@@ -48,7 +48,7 @@ for (const file of Object.keys(pin.files)) {
 
 // 2. locks + flags
 const c = PINNED.contract;
-assert.deepEqual(c.locks, { softwares: 42, mcp_tools: 36, stub_op_count: 363, software_count: 33, health_count: 41 }); n++;
+assert.deepEqual(c.locks, { softwares: 42, mcp_tools: 37, stub_op_count: 363, software_count: 33, health_count: 41 }); n++;
 ok(c.runtime.version === "2.0.0-rc1", "runtime version");
 // Cap-7 name-plane flags are ON in the runtime contract since c0bb9d33 (#367). Cap-7 is names only: not ICANN, no registrar, no egress.
 const namedLive = new Set(["mesh_node_live", "alt_internet_live", "packet_path_live", "cap7_live", "cap7_factory_live", "cap7_active_use", "cap7_name_plane_live", "cap7_is_name_plane"]);
@@ -93,7 +93,7 @@ r = await call("/v1/lockstep", { ...baseEnv, AZIEL_RUNTIME: bindingFor(PINNED) }
 b = await r.json();
 ok(r.status === 200 && b.state === "agree" && b.tether.ok === true, "runtime serves the pinned contract -> agree");
 ok(Object.values(b.flags).every((x) => x === false), "agree without leg proof still displays false");
-const moved = structuredClone(PINNED); moved.contract.locks.mcp_tools = 37; moved.contract_sha256 = await hashOf(moved.contract);
+const moved = structuredClone(PINNED); moved.contract.locks.mcp_tools = 38; moved.contract_sha256 = await hashOf(moved.contract);
 r = await call("/v1/lockstep", { ...baseEnv, AZIEL_RUNTIME: bindingFor(moved) });
 b = await r.json();
 ok(r.status === 503 && b.state === "drift" && b.code === "LOCKSTEP-DRIFT", "runtime moved -> drift");
