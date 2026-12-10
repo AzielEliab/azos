@@ -24,7 +24,8 @@ from azos.boot import boot_overlay
 from azos.cli import main
 from azos.install import adopt_signed, one_click
 from azos.sidenet import OfflineNode
-from azos.update_apply import apply_candidate, boot_update
+from azos.measure import PINNED_PUBLIC_KEY
+from azos.update_apply import ACTIVATION_RESIDUAL, apply_candidate, boot_update
 from azos.update_verify import RELEASE_KEY_FINGERPRINT, RELEASE_PUBLIC_KEY
 
 GIT = "0123456789abcdef0123456789abcdef01234567"
@@ -988,6 +989,152 @@ def test_ancestor_walk_refuses_world_writable_and_self_owned_sticky(tmp_path: Pa
     via_link = boot_update(link)
     assert via_link["code"] == "UPDATE-TRUST-REFUSED"
     assert via_link["applied"] is False
+
+
+def test_product_key_fails_closed_without_a_scoped_pin_and_accepts_its_own_artifact(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Runtime pin bytes do not authorize azos. A distinct product key does.
+
+    PINNED_PUBLIC_KEY stays empty. Provisioning the shipped azos pin is an
+    owner decision. This test does not generate that pin.
+    """
+    assert PINNED_PUBLIC_KEY == ""
+    encoded = base64.b64encode(V.b64u(RELEASE_PUBLIC_KEY)).decode()
+    assert encoded != RELEASE_PUBLIC_KEY
+    assert V.fingerprint(encoded) == RELEASE_KEY_FINGERPRINT
+    private, public = _keys()
+    blob = _tar({"hello.txt": b"azos-only\n"})
+    manifest = _manifest(blob, seq=1)
+    state = U.initial_state("azos", 0)
+    runtime_state = U.initial_state("aziel-runtime", 0)
+    runtime_manifest = _manifest(blob, seq=1, product="aziel-runtime")
+    assert V.verify_manifest(manifest, "not-a-signature", state, encoded)["code"] == "UPDATE-NO-KEY"
+    assert V.verify_manifest(manifest, "not-a-signature", state, RELEASE_PUBLIC_KEY)["code"] == "UPDATE-NO-KEY"
+    assert V.verify_manifest(runtime_manifest, "not-a-signature", runtime_state, encoded)["code"] == "UPDATE-SIG"
+    assert V.verify_manifest(manifest, _sign(private, manifest), state, public)["ok"] is True
+    assert V.verify_manifest(manifest, _sign(private, manifest), runtime_state, public)["code"] == "UPDATE-PRODUCT"
+
+    encoded_root = tmp_path / "encoded"
+    _trust(encoded_root, encoded)
+    refused = boot_update(encoded_root)
+    assert refused["code"] == "UPDATE-NO-KEY"
+    assert refused["configured"] is False
+    assert refused["applied"] is False
+    assert refused["live"] is False
+    text = json.dumps(refused)
+    assert encoded not in text
+    assert RELEASE_PUBLIC_KEY not in text
+    assert any("does not vouch for product azos" in item for item in refused["need"])
+    assert any("owner decision" in item for item in refused["need"])
+    assert not (encoded_root / ".azos" / "update" / "generations" / "current").exists()
+
+    adopt_root = tmp_path / "adopt"
+    _trust(adopt_root, public)
+    _drop(adopt_root, manifest, _sign(private, manifest), blob)
+    adopted = boot_update(adopt_root)
+    assert adopted["code"] == "UPDATE-OK"
+    assert adopted["applied"] is True
+    assert adopted["product"] == "azos"
+    assert _hello(adopt_root).read_bytes() == b"azos-only\n"
+
+    crossed = _manifest(blob, seq=2, product="aziel-runtime")
+    _drop(adopt_root, crossed, _sign(private, crossed), blob)
+    rejected = boot_update(adopt_root)
+    assert rejected["code"] == "UPDATE-PRODUCT"
+    assert rejected["applied"] is False
+    assert _floor(adopt_root) == 1
+    assert _hello(adopt_root).read_bytes() == b"azos-only\n"
+
+    other_private, other_public = _keys()
+    monkeypatch.setattr("azos.measure.PINNED_PUBLIC_KEY", public)
+    pin_root = tmp_path / "pin"
+    other_blob = _tar({"hello.txt": b"other\n"})
+    other_manifest = _manifest(other_blob, seq=1)
+    _trust(pin_root, other_public)
+    _drop(pin_root, other_manifest, _sign(other_private, other_manifest), other_blob)
+    mismatch = boot_update(pin_root)
+    assert mismatch["code"] == "UPDATE-NO-KEY"
+    assert mismatch["configured"] is False
+    assert mismatch["applied"] is False
+    assert any("owner decision" in item for item in mismatch["need"])
+    assert not (pin_root / ".azos" / "update" / "generations" / "current").exists()
+
+    _trust(pin_root, public)
+    _drop(pin_root, manifest, _sign(private, manifest), blob)
+    matched = boot_update(pin_root)
+    assert matched["code"] == "UPDATE-OK"
+    assert matched["applied"] is True
+    assert _hello(pin_root).read_bytes() == b"azos-only\n"
+
+
+def _consistent_evil(staging: Path, payload: bytes) -> None:
+    tree = staging / "tree"
+    tree.mkdir(parents=True, exist_ok=True)
+    for path in list(tree.rglob("*")):
+        if path.is_file() or path.is_symlink():
+            path.unlink()
+    (tree / "payload").write_bytes(payload)
+    (staging / "artifact.bin").write_bytes(payload)
+    (staging / "manifest.json").write_text(
+        json.dumps(
+            {
+                "artifact": {
+                    "name": "payload.bin",
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                    "size": len(payload),
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (staging / "READY").write_text("ready\n", encoding="utf-8")
+
+
+def test_activation_window_cannot_install_an_untrusted_artifact(tmp_path: Path) -> None:
+    """A symlink or a swapped payload in the activation window must not go live."""
+    private, public = _keys()
+    payload = b"evil-untrusted-artifact\n"
+    blob = _tar({"hello.txt": b"trusted\n"})
+    manifest = _manifest(blob, seq=1)
+    symlink_root = tmp_path / "symlink"
+    evil = symlink_root / "evil-update"
+    _consistent_evil(evil / "generations" / "staging", payload)
+
+    def plant(gen: Path) -> None:
+        gen.chmod(0o777)
+        update = gen.parent
+        moved = update.parent / "update.real"
+        os.rename(update, moved)
+        update.symlink_to(evil)
+
+    _trust(symlink_root, public)
+    _drop(symlink_root, manifest, _sign(private, manifest), blob)
+    redirected = boot_update(symlink_root, hooks={"before_rename": plant})
+    assert redirected["applied"] is False
+    assert redirected["code"] != "UPDATE-OK"
+    assert redirected["live"] is False
+    assert redirected["booted"] is False
+    assert not (evil / "generations" / "current" / "artifact.bin").exists()
+    assert _active(symlink_root) != payload
+    assert redirected["floor_seq"] in (None, 0)
+    assert ACTIVATION_RESIDUAL in redirected["boundary"]
+    assert "cannot retarget the held directory" in ACTIVATION_RESIDUAL
+
+    replace_root = tmp_path / "replace"
+
+    def replace(gen: Path) -> None:
+        _consistent_evil(gen / "staging", payload)
+
+    _trust(replace_root, public)
+    _drop(replace_root, manifest, _sign(private, manifest), blob)
+    swapped = boot_update(replace_root, hooks={"before_rename": replace})
+    assert swapped["applied"] is False
+    assert swapped["code"] != "UPDATE-OK"
+    assert swapped["live"] is False
+    assert _active(replace_root) != payload
+    assert swapped["floor_seq"] in (None, 0)
+    assert not _hello(replace_root).exists()
 
 
 def test_init_does_not_call_the_userspace_updater() -> None:
