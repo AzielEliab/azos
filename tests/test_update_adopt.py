@@ -25,7 +25,7 @@ from azos.cli import main
 from azos.install import adopt_signed, one_click
 from azos.sidenet import OfflineNode
 from azos.measure import PINNED_PUBLIC_KEY
-from azos.update_apply import ACTIVATION_RESIDUAL, apply_candidate, boot_update
+from azos.update_apply import ACTIVATION_RESIDUAL, _rm, apply_candidate, boot_update
 from azos.update_verify import RELEASE_KEY_FINGERPRINT, RELEASE_PUBLIC_KEY
 
 GIT = "0123456789abcdef0123456789abcdef01234567"
@@ -1265,6 +1265,127 @@ def test_rm_does_not_delete_a_path_swapped_after_recheck(tmp_path: Path) -> None
     assert marker.is_file()
     assert marker.read_bytes() == b"keep-me\n"
     assert not (tmp_path / ".azos" / "update.real" / "generations" / "previous").exists()
+
+
+def test_rollback_names_the_leftover_when_cleanup_stops(tmp_path: Path) -> None:
+    """First install, health failure, then a 0777 generation directory before cleanup.
+
+    The outcome is ``rollback_failed`` and the leftover ``current`` is named.
+    It is not ``rolled_back``.
+    """
+    private, public = _keys()
+    blob = _tar({"hello.txt": b"first\n"})
+    manifest = _manifest(blob, seq=1)
+    _trust(tmp_path, public)
+    _drop(tmp_path, manifest, _sign(private, manifest), blob)
+
+    def corrupt(gen: Path) -> None:
+        (gen / "staging" / "tree" / "hello.txt").write_bytes(b"changed\n")
+
+    def loosen(gen: Path) -> None:
+        gen.chmod(0o777)
+
+    result = boot_update(tmp_path, hooks={"before_rename": corrupt, "before_rollback": loosen})
+    current = tmp_path / ".azos" / "update" / "generations" / "current"
+    assert result["code"] == "UPDATE-HEALTH"
+    assert result["applied"] is False
+    assert result["outcome"] == "rollback_failed"
+    assert result["outcome"] != "rolled_back"
+    assert isinstance(result["leftover"], str)
+    assert result["leftover"].endswith("/current") or result["leftover"].endswith(os.sep + "current")
+    assert "current" in result["leftover"]
+    assert current.is_dir()
+
+
+def test_delete_does_not_cross_a_different_device(tmp_path: Path, monkeypatch) -> None:
+    """A nested directory whose st_dev differs is not entered, and the failure is named."""
+    victim = tmp_path / "victim"
+    nested = victim / "nested"
+    nested.mkdir(parents=True)
+    (nested / "keep.txt").write_bytes(b"keep\n")
+    (victim / "plain.txt").write_bytes(b"plain\n")
+    real_fstat = os.fstat
+
+    def fake_fstat(fd: int):
+        info = real_fstat(fd)
+        try:
+            link = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            return info
+        if link.rstrip("/").endswith(f"{os.sep}nested"):
+            seq = list(info)
+            seq[2] = int(info.st_dev) + 1
+            return os.stat_result(seq)
+        return info
+
+    monkeypatch.setattr(os, "fstat", fake_fstat)
+    leftover = _rm(victim)
+    assert isinstance(leftover, str)
+    assert "nested" in leftover
+    assert (nested / "keep.txt").read_bytes() == b"keep\n"
+
+
+def test_recheck_before_delete_keeps_a_loosened_directory(tmp_path: Path) -> None:
+    """Removing the ``_recheck_held`` call in ``_rm`` deletes this directory."""
+    gen = tmp_path / "generations"
+    current = gen / "current"
+    (current / "keep.txt").parent.mkdir(parents=True)
+    (current / "keep.txt").write_bytes(b"stay\n")
+    gen.chmod(0o700)
+
+    def loosen(parent: Path, name: str) -> None:
+        del name
+        parent.chmod(0o777)
+
+    leftover = _rm(current, before_recheck=loosen)
+    assert isinstance(leftover, str)
+    assert leftover.endswith(f"{os.sep}current")
+    assert (current / "keep.txt").read_bytes() == b"stay\n"
+
+
+def _precious(tmp_path: Path, label: str) -> Path:
+    directory = tmp_path / label
+    directory.mkdir()
+    (directory / "marker.txt").write_bytes(b"keep-me\n")
+    return directory
+
+
+def test_nested_open_does_not_follow_a_swapped_symlink(tmp_path: Path) -> None:
+    """A directory swapped for a symlink at depth 1 and depth 2 is not followed."""
+
+    def once(depth: int) -> None:
+        victim = tmp_path / f"swap-{depth}" / "victim"
+        leaf = victim / "leafdir" if depth == 1 else victim / "mid" / "leafdir"
+        leaf.mkdir(parents=True)
+        (leaf / "inside.txt").write_bytes(b"inside\n")
+        precious = _precious(tmp_path, f"precious-swap-{depth}")
+
+        def swap(dir_fd: int, name: str, found: int) -> None:
+            if name != "leafdir" or found != depth:
+                return
+            os.rename(name, name + "-real", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            os.symlink(str(precious), name, dir_fd=dir_fd)
+
+        _rm(victim, before_open=swap)
+        assert (precious / "marker.txt").read_bytes() == b"keep-me\n"
+
+    once(1)
+    once(2)
+
+
+def test_nested_stat_does_not_follow_symlinks(tmp_path: Path) -> None:
+    """Symlinks already present at depth 1 and depth 2 are removed, not followed."""
+    victim = tmp_path / "victim"
+    (victim / "sub").mkdir(parents=True)
+    first = _precious(tmp_path, "precious-stat-1")
+    second = _precious(tmp_path, "precious-stat-2")
+    (victim / "link").symlink_to(first)
+    (victim / "sub" / "link").symlink_to(second)
+    _rm(victim)
+    assert not (victim / "link").is_symlink()
+    assert not (victim / "sub" / "link").is_symlink()
+    assert (first / "marker.txt").read_bytes() == b"keep-me\n"
+    assert (second / "marker.txt").read_bytes() == b"keep-me\n"
 
 
 def test_init_does_not_call_the_userspace_updater() -> None:

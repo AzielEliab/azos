@@ -32,8 +32,10 @@ Boundary (this slice does not pretend these are done):
   generation directory with ``O_DIRECTORY|O_NOFOLLOW`` and holds those fds.
   Modes and the staged bytes are read from the held fds immediately before
   ``renameat``. A symlink planted at an ancestor is not followed. Rollback
-  cleanup deletes a child through those same fds, so a symlink planted after
-  the recheck cannot retarget the delete. What remains is ``ACTIVATION_RESIDUAL``.
+  cleanup deletes a child through those same fds. A symlink planted after the
+  recheck cannot retarget the delete. A delete that stops while the target
+  remains is reported. A child on another device is not entered. What remains
+  is ``ACTIVATION_RESIDUAL``.
 
 Author: Aziel Eliab.
 """
@@ -122,7 +124,9 @@ ACTIVATION_RESIDUAL = (
     "access only for a process that acts in that gap. Another user cannot change "
     "the mode of these directories. Root, or this user, can. "
     "Rollback cleanup deletes a child through those held directory fds. "
-    "A symlink planted after that recheck cannot retarget the delete."
+    "A symlink planted after that recheck cannot retarget the delete. "
+    "If the delete stops and the target remains, that failure is reported. "
+    "A child on another device is not entered."
 )
 
 BOUNDARY: tuple[str, ...] = (
@@ -160,6 +164,14 @@ class _Transport(Exception):
 
 class _Unsafe(Exception):
     """The archive is not safe to unpack."""
+
+
+class _DeleteFailed(Exception):
+    """Cleanup stopped and the named target is still present."""
+
+    def __init__(self, target: str) -> None:
+        self.target = target
+        super().__init__(target)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1087,58 +1099,125 @@ def _write_file(path: Path, data: bytes) -> None:
         os.close(fd)
 
 
-def _rm_name(dir_fd: int, name: str) -> None:
-    """Delete ``name`` inside an already-open directory. Do not follow a symlink."""
+def _entry_remains(dir_fd: int, name: str) -> bool:
+    """True when ``name`` is still visible in ``dir_fd`` without following a symlink."""
+    try:
+        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _still_present(path: Path) -> bool:
+    return path.is_symlink() or path.exists()
+
+
+def _rm_name(
+    dir_fd: int,
+    name: str,
+    root_dev: int | None,
+    *,
+    depth: int,
+    before_open: Callable[[int, str, int], None] | None,
+) -> str | None:
+    """Delete ``name`` inside an already-open directory.
+
+    Return the leftover relative path when the entry remains. Do not follow
+    a symlink. Do not descend into a directory whose device differs from the
+    root target.
+    """
     try:
         info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
     except FileNotFoundError:
-        return
+        return None
     except OSError:
-        return
+        return name if _entry_remains(dir_fd, name) else None
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
         try:
             os.unlink(name, dir_fd=dir_fd)
         except FileNotFoundError:
-            return
-        return
+            return None
+        except OSError:
+            return name if _entry_remains(dir_fd, name) else None
+        return name if _entry_remains(dir_fd, name) else None
+    if before_open is not None:
+        before_open(dir_fd, name, depth)
+    nested_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        nested_flags |= os.O_CLOEXEC
     try:
-        child = os.open(name, _dir_flags(), dir_fd=dir_fd)
+        child = os.open(name, nested_flags, dir_fd=dir_fd)
     except OSError:
-        return
+        return name if _entry_remains(dir_fd, name) else None
     try:
-        entries = list(os.listdir(child))
+        opened = os.fstat(child)
+        if root_dev is None:
+            root_dev = opened.st_dev
+        elif opened.st_dev != root_dev:
+            return name
+        try:
+            entries = list(os.listdir(child))
+        except OSError:
+            return name if _entry_remains(dir_fd, name) else None
         for entry in entries:
-            _rm_name(child, entry)
+            leftover = _rm_name(child, entry, root_dev, depth=depth + 1, before_open=before_open)
+            if leftover:
+                return f"{name}/{leftover}"
     finally:
         os.close(child)
     try:
         os.rmdir(name, dir_fd=dir_fd)
     except OSError:
-        return
+        return name if _entry_remains(dir_fd, name) else None
+    return name if _entry_remains(dir_fd, name) else None
 
 
-def _rm(path: Path, *, hook: Callable[[Path, str], None] | None = None) -> None:
+def _rm(
+    path: Path,
+    *,
+    hook: Callable[[Path, str], None] | None = None,
+    before_recheck: Callable[[Path, str], None] | None = None,
+    before_open: Callable[[int, str, int], None] | None = None,
+) -> str | None:
     """Delete ``path`` through the held fd of its parent.
 
-    The parent is opened no-follow and rechecked first. ``hook`` runs after
-    that recheck and before the delete. The delete uses ``unlinkat`` relative
-    to the fd already held, so a symlink planted in the path cannot retarget it.
+    Return the leftover path when an error stops the delete and the target
+    remains. The parent is opened no-follow. ``before_recheck`` runs after
+    that open and before ``_recheck_held``. ``hook`` runs after the recheck
+    and before the delete. The delete uses ``unlinkat`` on the fd already
+    held, so a symlink planted in the path cannot retarget it.
     """
     parent = Path(path).parent
     name = Path(path).name
     if not parent.is_absolute() or not name or name in {".", ".."}:
-        return
+        return str(path) if _still_present(path) else None
     try:
         fds = _open_from_root(parent)
     except _Unsafe:
-        return
+        return str(path) if _still_present(path) else None
     try:
+        if before_recheck is not None:
+            before_recheck(parent, name)
         _recheck_held(fds, parent)
         if hook is not None:
             hook(parent, name)
-        _rm_name(fds[-1], name)
+        leftover = _rm_name(fds[-1], name, None, depth=0, before_open=before_open)
+        if leftover:
+            return str(parent / leftover)
+        if _entry_remains(fds[-1], name):
+            return str(path)
+        return None
     except _Unsafe:
-        return
+        remains = False
+        try:
+            remains = _entry_remains(fds[-1], name)
+        except OSError:
+            remains = False
+        if remains or _still_present(path):
+            return str(path)
+        return None
     finally:
         _close_fds(fds)
 
@@ -1169,10 +1248,22 @@ class AzosUpdateHost:
         self._transport_failed = False
         self.recovered: str | None = None
         self._expected_artifact: bytes | None = None
+        self.cleanup_leftover: str | None = None
 
-    def _discard(self, path: Path) -> None:
-        hook = self.hooks.get("before_rm")
-        _rm(path, hook=hook if callable(hook) else None)
+    def _discard(self, path: Path) -> str | None:
+        def take(key: str) -> Callable[..., None] | None:
+            fn = self.hooks.get(key)
+            return fn if callable(fn) else None
+
+        leftover = _rm(
+            path,
+            hook=take("before_rm"),
+            before_recheck=take("before_recheck"),
+            before_open=take("before_open"),
+        )
+        if leftover:
+            self.cleanup_leftover = leftover
+        return leftover
 
     def now(self) -> str:
         return _now()
@@ -1434,13 +1525,20 @@ class AzosUpdateHost:
         current = self.gen / "current"
         previous = self.gen / "previous"
         staging = self.gen / "staging"
+        notice = self.hooks.get("before_rollback")
+        if callable(notice):
+            notice(self.gen)
         if not _stable_dir(self.gen):
             self._swapped = False
             return
         if not self._swapped:
-            self._discard(staging)
+            leftover = self._discard(staging)
+            if leftover:
+                raise _DeleteFailed(leftover)
             return
-        self._discard(current)
+        leftover = self._discard(current)
+        if leftover:
+            raise _DeleteFailed(leftover)
         if previous.exists() and not previous.is_symlink():
             try:
                 _rename_children(self.gen, [("previous", "current")])
@@ -1814,6 +1912,7 @@ def _public(
         "recovered": host.recovered,
         "source": row.get("source") if isinstance(row.get("source"), str) else None,
         "outcome": row.get("outcome") if isinstance(row.get("outcome"), str) else None,
+        "leftover": row.get("leftover") if isinstance(row.get("leftover"), str) else None,
         "floor_seq": state.get("floor_seq") if V.sint(state.get("floor_seq")) else None,
         "installed_seq": state.get("installed_seq") if V.sint(state.get("installed_seq")) else None,
         "manifest_hash": state.get("manifest_hash") if isinstance(state.get("manifest_hash"), str) else None,
