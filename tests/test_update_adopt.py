@@ -991,13 +991,15 @@ def test_ancestor_walk_refuses_world_writable_and_self_owned_sticky(tmp_path: Pa
     assert via_link["applied"] is False
 
 
-def test_product_key_fails_closed_without_a_scoped_pin_and_accepts_its_own_artifact(
+def test_runtime_pin_bytes_do_not_authorize_azos_other_operator_keys_still_can(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Runtime pin bytes do not authorize azos. A distinct product key does.
+    """The published runtime pin does not authorize product azos, in any encoding.
 
-    PINNED_PUBLIC_KEY stays empty. Provisioning the shipped azos pin is an
-    owner decision. This test does not generate that pin.
+    While ``PINNED_PUBLIC_KEY`` is empty, any other operator public key in
+    ``trust.json`` still adopts. That is an owner decision. This test does
+    not change that behavior and does not generate a pin. When the pin is
+    set, only that key authorizes product azos.
     """
     assert PINNED_PUBLIC_KEY == ""
     encoded = base64.b64encode(V.b64u(RELEASE_PUBLIC_KEY)).decode()
@@ -1120,6 +1122,9 @@ def test_activation_window_cannot_install_an_untrusted_artifact(tmp_path: Path) 
     assert redirected["floor_seq"] in (None, 0)
     assert ACTIVATION_RESIDUAL in redirected["boundary"]
     assert "cannot retarget the held directory" in ACTIVATION_RESIDUAL
+    real_gen = symlink_root / ".azos" / "update.real" / "generations"
+    assert not (real_gen / "current").exists()
+    assert (real_gen / "staging" / "artifact.bin").read_bytes() == blob
 
     replace_root = tmp_path / "replace"
 
@@ -1135,6 +1140,37 @@ def test_activation_window_cannot_install_an_untrusted_artifact(tmp_path: Path) 
     assert _active(replace_root) != payload
     assert swapped["floor_seq"] in (None, 0)
     assert not _hello(replace_root).exists()
+
+
+def test_recheck_held_does_not_rename_when_the_path_is_replaced(tmp_path: Path) -> None:
+    """``_recheck_held`` must refuse before renameat.
+
+    Without that check the held directory still renames ``staging`` to
+    ``current`` while the report says nothing was applied, because the
+    path now points at a different tree and the refusal does not undo
+    the rename.
+    """
+    private, public = _keys()
+    blob = _tar({"hello.txt": b"held\n"})
+    manifest = _manifest(blob, seq=1)
+    _trust(tmp_path, public)
+    _drop(tmp_path, manifest, _sign(private, manifest), blob)
+    evil = tmp_path / "evil-update"
+    _consistent_evil(evil / "generations" / "staging", b"evil-untrusted-artifact\n")
+
+    def plant(gen: Path) -> None:
+        update = gen.parent
+        moved = update.parent / "update.real"
+        os.rename(update, moved)
+        update.symlink_to(evil)
+
+    result = boot_update(tmp_path, hooks={"before_rename": plant})
+    assert result["applied"] is False
+    assert result["code"] != "UPDATE-OK"
+    real_gen = tmp_path / ".azos" / "update.real" / "generations"
+    assert not (real_gen / "current").exists()
+    assert (real_gen / "staging" / "artifact.bin").read_bytes() == blob
+    assert not (evil / "generations" / "current").exists()
 
 
 def test_init_does_not_call_the_userspace_updater() -> None:
