@@ -1,9 +1,9 @@
 {
   "spec": "AZ-LOCKSTEP-1.0",
   "runtime_repo": "AzielEliab/aziel-runtime",
-  "runtime_commit": "ed3350c57a870c11c36efec11378581e04ec4777",
+  "runtime_commit": "2f916f747bcf273b84ae63cf449e6db530c449f6",
   "runtime_version": "2.0.0-rc1",
-  "contract_sha256": "c44103e8d5c4d5bc1b06329a1949eac0ec9a52826e2c1c31d0668c8f23a5a35d",
+  "contract_sha256": "71cde49c108360b7c4ee0a1667038e2f0e9dbab423a1e964d263e16c82fcbc88",
   "tokens_sha256": "0515818b4de04a624c15d9e603ebdf20e1217a57115957ce434ab93ad88e2786",
   "css_sha256": "496be77f2dd44d295d8ef33936c977a2c9d68237b4d1086abae0c854a80f13ff",
   "hints_sha256": "31d107ef0b113a5e5807128558a46a1d40afcc0da424e9ec34c6d94ddc12d679",
@@ -12,8 +12,8 @@
     "vendor/lockstep/tokens-css.js": "3d15c0f2aaf99ed855dda79b978b44e48155be261debb738dd77eaebdf8e26e6",
     "vendor/lockstep/tokens.json": "64c7a4abaadcd0108b3643f072435b7a7d1cd1daa2dd3459c7ce2123943225ee",
     "vendor/lockstep/tokens.css": "496be77f2dd44d295d8ef33936c977a2c9d68237b4d1086abae0c854a80f13ff",
-    "vendor/lockstep/lockstep.json": "3145ec27de45bf571345c2447720a52d87ab9c6ead506e63a0c7940012efcb66",
-    "vendor/lockstep/pinned.js": "c9175746af4ff9a7a9e32a16b2c2e209e1b3b05e11e52ee9aa52603847d35dd8",
+    "vendor/lockstep/lockstep.json": "93d6decc38b94f1ed59a741dc33bd0f5436b1d0b9dd6ba140bc5e0e1b1f82983",
+    "vendor/lockstep/pinned.js": "63676a5e5987f7312c0963c6f136109266a9723cc3ecd4f63b2e61550abd6ba4",
     "vendor/lockstep/tokens.js": "7abc29a05566cbd53079bb58d97c0354e9a5158fda8d9a56d1a6f679a6708644",
     "vendor/lockstep/hints-html.js": "1260b9c17d218873050eade9f132e14481dae91b666fd20339f5e0cada14452c"
   }
