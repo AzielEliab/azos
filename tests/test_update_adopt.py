@@ -1784,6 +1784,173 @@ def test_failed_staging_discard_names_the_leftover(tmp_path: Path) -> None:
     assert result["recovered"] != "staging-discarded"
 
 
+def test_mounted_name_readlink_error_keeps_content(tmp_path: Path, monkeypatch) -> None:
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "secret.txt").write_bytes(b"secret\n")
+    real = os.readlink
+
+    def boom(path: str) -> str:
+        if str(path).startswith("/proc/self/fd/"):
+            raise OSError(errno.EIO, "readlink failed")
+        return real(path)
+
+    monkeypatch.setattr(os, "readlink", boom)
+    leftover = _rm(victim)
+    assert isinstance(leftover, str)
+    assert (victim / "secret.txt").read_bytes() == b"secret\n"
+
+
+def test_mounted_name_ismount_error_keeps_content(tmp_path: Path, monkeypatch) -> None:
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "secret.txt").write_bytes(b"secret\n")
+
+    def boom(path: str) -> bool:
+        raise OSError(errno.EIO, "ismount failed")
+
+    monkeypatch.setattr(os.path, "ismount", boom)
+    leftover = _rm(victim)
+    assert isinstance(leftover, str)
+    assert (victim / "secret.txt").read_bytes() == b"secret\n"
+
+
+def test_unreadable_mnt_id_keeps_content(tmp_path: Path, monkeypatch) -> None:
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "secret.txt").write_bytes(b"secret\n")
+    loose = tmp_path / "loose.txt"
+    loose.write_bytes(b"loose\n")
+    real_read = Path.read_text
+
+    def boom(self: Path, *args, **kwargs) -> str:
+        text = str(self)
+        if text.startswith("/proc/self/fdinfo/") or text == "/proc/self/mountinfo":
+            raise OSError(errno.EIO, "proc unreadable")
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", boom)
+    leftover = _rm(victim)
+    assert isinstance(leftover, str)
+    assert (victim / "secret.txt").read_bytes() == b"secret\n"
+    file_left = _rm(loose)
+    assert isinstance(file_left, str)
+    assert loose.read_bytes() == b"loose\n"
+
+
+def test_missing_mnt_id_line_keeps_content(tmp_path: Path, monkeypatch) -> None:
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "secret.txt").write_bytes(b"secret\n")
+    real_read = Path.read_text
+
+    def boom(self: Path, *args, **kwargs) -> str:
+        text = str(self)
+        if text.startswith("/proc/self/fdinfo/"):
+            return "pos:\t0\nflags:\t0\n"
+        if text == "/proc/self/mountinfo":
+            raise OSError(errno.EIO, "mountinfo unreadable")
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", boom)
+    leftover = _rm(victim)
+    assert isinstance(leftover, str)
+    assert (victim / "secret.txt").read_bytes() == b"secret\n"
+
+
+def test_same_device_bind_mount_is_not_wiped(tmp_path: Path) -> None:
+    """A same-device bind is kept. The walk is _rm_name: inside the user namespace, opening from / refuses host-owned ancestors, so _rm never reaches the mount. Skip when unshare -Urm is absent."""
+    import subprocess
+    import sys
+
+    import pytest
+
+    probe = subprocess.run(["unshare", "-Urm", "true"], capture_output=True, text=True)
+    if probe.returncode != 0:
+        reason = (probe.stderr or probe.stdout or "unshare -Urm failed").strip()
+        pytest.skip("unshare -Urm is not available: " + reason[:200])
+    code = r"""
+import os, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+root = Path(sys.argv[2])
+src = root / "src"
+tree = root / "tree"
+bound = tree / "mounted"
+nested_src = root / "nested-src"
+victim = root / "victim"
+src.mkdir()
+(src / "secret.txt").write_bytes(b"secret\n")
+tree.mkdir()
+bound.mkdir()
+nested_src.mkdir()
+(nested_src / "secret.txt").write_bytes(b"nested\n")
+victim.mkdir()
+(victim / "sub").mkdir()
+(victim / "plain.txt").write_bytes(b"plain\n")
+subprocess.check_call(["mount", "--bind", str(src), str(bound)])
+subprocess.check_call(["mount", "--bind", str(nested_src), str(victim / "sub")])
+from azos.update_apply import _mnt_id, _rm_name
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+if hasattr(os, "O_CLOEXEC"):
+    flags |= os.O_CLOEXEC
+tree_fd = os.open(str(tree), flags)
+root_fd = os.open(str(root), flags)
+bound_fd = os.open(str(bound), flags)
+try:
+    root_mnt = _mnt_id(tree_fd)
+    bound_mnt = _mnt_id(bound_fd)
+    assert root_mnt is not None and bound_mnt is not None and bound_mnt != root_mnt, (root_mnt, bound_mnt)
+    top = _rm_name(tree_fd, "mounted", root_mnt, depth=0, before_open=None)
+    inner = _rm_name(root_fd, "victim", _mnt_id(root_fd), depth=0, before_open=None)
+finally:
+    os.close(bound_fd)
+    os.close(tree_fd)
+    os.close(root_fd)
+assert top == "mounted", top
+assert (src / "secret.txt").read_bytes() == b"secret\n", top
+assert (bound / "secret.txt").read_bytes() == b"secret\n", top
+assert (nested_src / "secret.txt").read_bytes() == b"nested\n", inner
+assert (victim / "sub" / "secret.txt").read_bytes() == b"nested\n", inner
+"""
+    repo = str(Path(__file__).resolve().parents[1])
+    proc = subprocess.run(
+        ["unshare", "-Urm", sys.executable, "-c", code, repo, str(tmp_path)],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_unsafe_rename_keeps_unstable_staging(tmp_path: Path, monkeypatch) -> None:
+    """``_Unsafe`` during promotion, with an unstable path, keeps staging."""
+    private, public = _keys()
+    blob = _tar({"hello.txt": b"kept\n"})
+    manifest = _manifest(blob, seq=1)
+    signature = _sign(private, manifest)
+    real = tmp_path / "real"
+    staging = real / ".azos" / "update" / "generations" / "staging"
+    (staging / "tree").mkdir(parents=True)
+    (staging / "tree" / "hello.txt").write_bytes(b"kept\n")
+    (staging / "artifact.bin").write_bytes(blob)
+    (staging / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (staging / "signature.txt").write_text(signature + "\n", encoding="utf-8")
+    (staging / "READY").write_text("ready\n", encoding="utf-8")
+    link = tmp_path / "link"
+    link.symlink_to(real)
+
+    def refuse(*args, **kwargs):
+        raise _Unsafe("rename refused")
+
+    monkeypatch.setattr("azos.update_apply._rename_children", refuse)
+    from azos.update_apply import AzosUpdateHost
+
+    host = AzosUpdateHost(link, {"product": "azos", "public_key": public, "enabled": True, "max_bytes": 8 * 1024 * 1024})
+    host._finish_or_drop_staging()
+    assert host.recovered == "staging-kept"
+    assert (staging / "tree" / "hello.txt").read_bytes() == b"kept\n"
+
+
 def test_init_does_not_call_the_userspace_updater() -> None:
     init = (Path(__file__).resolve().parents[1] / "image" / "init").read_text(encoding="utf-8")
     assert "update_apply" not in init

@@ -34,8 +34,12 @@ Boundary (this slice does not pretend these are done):
   ``renameat``. A symlink planted at an ancestor is not followed. Rollback
   cleanup deletes a child through the held parent directory fd. It does not
   follow a symlink. At every directory in the walk it refuses to enter a
-  path when ``os.path.ismount`` is true or when that path's device id differs
-  from its parent, and it stops the walk there. A delete that stops while
+  path when ``os.path.ismount`` is true, when that path's device id differs
+  from its parent, or when the opened directory's mount id differs from the
+  cleanup parent's. The mount id comes from ``/proc/self/fdinfo`` and, if
+  that line is missing, from ``/proc/self/mountinfo``. When the id cannot be
+  read, the walk stops and the directory is kept. A bind that shares the
+  cleanup parent's mount id is not distinguished. A delete that stops while
   the target remains is reported. What remains is ``ACTIVATION_RESIDUAL``.
 
 Author: Aziel Eliab.
@@ -126,9 +130,13 @@ ACTIVATION_RESIDUAL = (
     "the mode of these directories. Root, or this user, can. "
     "Rollback cleanup deletes a child through the held parent directory fd. "
     "A symlink is not followed. At every directory in the walk, a path is not "
-    "entered when os.path.ismount is true or when its device id differs from "
-    "its parent, and the walk stops there. A delete that stops while the "
-    "target remains is reported."
+    "entered when os.path.ismount is true, when its device id differs from "
+    "its parent, or when the opened directory's mnt_id differs from the "
+    "cleanup parent's. mnt_id is read from /proc/self/fdinfo and, if that "
+    "line is missing, from /proc/self/mountinfo. When the id cannot be read, "
+    "the walk stops and the directory is kept. A bind that shares the "
+    "cleanup parent's mnt_id is not distinguished. A delete that stops while "
+    "the target remains is reported."
 )
 
 BOUNDARY: tuple[str, ...] = (
@@ -1135,9 +1143,63 @@ def _mounted_name(dir_fd: int, name: str) -> bool:
         return True
 
 
+def _mount_covers(point: str, target: str) -> bool:
+    """True when ``target`` is the mount point ``point`` or a path inside it."""
+    if point == "/":
+        return target.startswith("/")
+    point = point.rstrip("/")
+    return target == point or target.startswith(point + "/")
+
+
+def _mnt_id_from_mountinfo(fd: int) -> int | None:
+    """Mount id of ``fd`` from ``/proc/self/mountinfo``, or None."""
+    try:
+        target = os.readlink(f"/proc/self/fd/{fd}")
+    except OSError:
+        return None
+    try:
+        rows = Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return None
+    best: tuple[int, int] | None = None
+    for row in rows:
+        parts = row.split()
+        if len(parts) < 5:
+            continue
+        try:
+            mount_id = int(parts[0])
+        except ValueError:
+            continue
+        point = parts[4].replace("\\040", " ")
+        if _mount_covers(point, target) and (best is None or len(point) > best[0]):
+            best = (len(point), mount_id)
+    return None if best is None else best[1]
+
+
+def _mnt_id(fd: int) -> int | None:
+    """Mount id of an open directory, or None when it cannot be read.
+
+    ``/proc/self/fdinfo`` is the first source. ``/proc/self/mountinfo`` is
+    the fallback. Either source missing, or a missing ``mnt_id`` line, is
+    None so the caller keeps the directory.
+    """
+    try:
+        text = Path(f"/proc/self/fdinfo/{fd}").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        text = ""
+    for line in text.splitlines():
+        if line.startswith("mnt_id:"):
+            try:
+                return int(line.split(":", 1)[1].strip())
+            except ValueError:
+                break
+    return _mnt_id_from_mountinfo(fd)
+
+
 def _rm_name(
     dir_fd: int,
     name: str,
+    root_mnt: int | None,
     *,
     depth: int,
     before_open: Callable[[int, str, int], None] | None,
@@ -1145,8 +1207,9 @@ def _rm_name(
     """Delete ``name`` inside an already-open directory.
 
     Return the leftover relative path when the entry remains. Do not follow
-    a symlink. Do not enter a mount point or a directory whose device id
-    differs from this parent. Stop the walk when that happens.
+    a symlink. Do not enter a mount point, a directory whose device id
+    differs from this parent, or a directory whose mount id differs from
+    ``root_mnt``. When a mount id cannot be read, keep that directory.
     """
     try:
         info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
@@ -1178,12 +1241,17 @@ def _rm_name(
         opened = os.fstat(child)
         if opened.st_dev != parent_dev:
             return name
+        child_mnt = _mnt_id(child)
+        if root_mnt is None or child_mnt is None or child_mnt != root_mnt:
+            return name
         try:
             entries = list(os.listdir(child))
         except OSError:
             return name if _entry_remains(dir_fd, name) else None
         for entry in entries:
-            leftover = _rm_name(child, entry, depth=depth + 1, before_open=before_open)
+            leftover = _rm_name(
+                child, entry, root_mnt, depth=depth + 1, before_open=before_open
+            )
             if leftover:
                 return f"{name}/{leftover}"
     finally:
@@ -1225,7 +1293,12 @@ def _rm(
         _recheck_held(fds, parent)
         if hook is not None:
             hook(parent, name)
-        leftover = _rm_name(fds[-1], name, depth=0, before_open=before_open)
+        root_mnt = _mnt_id(fds[-1])
+        if root_mnt is None:
+            if _entry_remains(fds[-1], name) or _still_present(path):
+                return str(path)
+            return None
+        leftover = _rm_name(fds[-1], name, root_mnt, depth=0, before_open=before_open)
         if after_delete is not None:
             after_delete(parent, name)
         if leftover:
