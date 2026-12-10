@@ -122,19 +122,23 @@ def apply_offer(
 
     def done(code: str, manifest_hash: str | None = None, outcome: str = "refused") -> dict[str, Any]:
         state["last_code"] = code
+        receipt = {
+            "product": state.get("product"),
+            "from_seq": state.get("installed_seq"),
+            "to_seq": to_seq,
+            "manifest_hash": manifest_hash,
+            "source": source,
+            "outcome": outcome,
+            "code": code,
+            "at": at,
+        }
+        leftover = getattr(host, "cleanup_leftover", None)
+        if isinstance(leftover, str) and leftover:
+            receipt["leftover"] = leftover
         row = update_receipt(
             host,
             state,
-            {
-                "product": state.get("product"),
-                "from_seq": state.get("installed_seq"),
-                "to_seq": to_seq,
-                "manifest_hash": manifest_hash,
-                "source": source,
-                "outcome": outcome,
-                "code": code,
-                "at": at,
-            },
+            receipt,
         )
         host.save(state)
         return {"ok": code == C["ok"], "code": code, "row": row, "live": False}
