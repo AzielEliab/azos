@@ -1142,6 +1142,8 @@ def _rm_name(
         except OSError:
             return name if _entry_remains(dir_fd, name) else None
         return name if _entry_remains(dir_fd, name) else None
+    if root_dev is not None and info.st_dev != root_dev:
+        return name
     if before_open is not None:
         before_open(dir_fd, name, depth)
     nested_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
