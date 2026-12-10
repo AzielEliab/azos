@@ -7,6 +7,7 @@ an AZ-OS pin and not the runtime pin. No network release is fetched.
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import io
 import json
@@ -1295,6 +1296,178 @@ def test_rollback_names_the_leftover_when_cleanup_stops(tmp_path: Path) -> None:
     assert result["leftover"].endswith("/current") or result["leftover"].endswith(os.sep + "current")
     assert "current" in result["leftover"]
     assert current.is_dir()
+    saved = json.loads((tmp_path / ".azos" / "update" / "state.json").read_text(encoding="utf-8"))
+    assert saved["paused"] is True
+    assert current.is_dir()
+    assert boot_update(tmp_path)["code"] == "UPDATE-PAUSED"
+
+
+def _pause_after_failed_cleanup(tmp_path: Path, monkeypatch, prepare, install) -> dict:
+    """Health check fails, then ``install`` arms one cleanup error before rollback."""
+    private, public = _keys()
+    blob = _tar({"hello.txt": b"first\n"})
+    manifest = _manifest(blob, seq=1)
+    _trust(tmp_path, public)
+    _drop(tmp_path, manifest, _sign(private, manifest), blob)
+    armed = {"on": False}
+
+    def corrupt(gen: Path) -> None:
+        (gen / "staging" / "tree" / "hello.txt").write_bytes(b"changed\n")
+
+    def before_rollback(gen: Path) -> None:
+        prepare(gen)
+        armed["on"] = True
+
+    install(monkeypatch, armed)
+    result = boot_update(tmp_path, hooks={"before_rename": corrupt, "before_rollback": before_rollback})
+    assert result["code"] == "UPDATE-HEALTH"
+    assert result["applied"] is False
+    assert result["outcome"] == "rollback_failed"
+    assert result["outcome"] != "rolled_back"
+    assert isinstance(result["leftover"], str)
+    saved = json.loads((tmp_path / ".azos" / "update" / "state.json").read_text(encoding="utf-8"))
+    assert saved["paused"] is True
+    return result
+
+
+def test_stat_oserror_pauses_instead_of_rolled_back(tmp_path: Path, monkeypatch) -> None:
+    real = os.stat
+
+    def prepare(gen: Path) -> None:
+        (gen / "current" / "stuck-stat.txt").write_bytes(b"stay\n")
+
+    def install(patch, armed: dict) -> None:
+        def boom(name, *args, **kwargs):
+            if armed["on"] and kwargs.get("dir_fd") is not None and name == "stuck-stat.txt":
+                raise OSError(errno.EIO, "stat failed")
+            return real(name, *args, **kwargs)
+
+        patch.setattr(os, "stat", boom)
+
+    result = _pause_after_failed_cleanup(tmp_path, monkeypatch, prepare, install)
+    assert "stuck-stat.txt" in result["leftover"]
+    assert (tmp_path / ".azos" / "update" / "generations" / "current" / "stuck-stat.txt").is_file()
+    assert boot_update(tmp_path)["code"] == "UPDATE-PAUSED"
+
+
+def test_unlink_oserror_pauses_instead_of_rolled_back(tmp_path: Path, monkeypatch) -> None:
+    real = os.unlink
+
+    def prepare(gen: Path) -> None:
+        (gen / "current" / "stuck-unlink.txt").write_bytes(b"stay\n")
+
+    def install(patch, armed: dict) -> None:
+        def boom(name, *args, **kwargs):
+            if armed["on"] and kwargs.get("dir_fd") is not None and name == "stuck-unlink.txt":
+                raise OSError(errno.EIO, "unlink failed")
+            return real(name, *args, **kwargs)
+
+        patch.setattr(os, "unlink", boom)
+
+    result = _pause_after_failed_cleanup(tmp_path, monkeypatch, prepare, install)
+    assert "stuck-unlink.txt" in result["leftover"]
+    assert (tmp_path / ".azos" / "update" / "generations" / "current" / "stuck-unlink.txt").is_file()
+    assert boot_update(tmp_path)["code"] == "UPDATE-PAUSED"
+
+
+def test_open_oserror_pauses_instead_of_rolled_back(tmp_path: Path, monkeypatch) -> None:
+    real = os.open
+
+    def prepare(gen: Path) -> None:
+        nested = gen / "current" / "nestdir"
+        nested.mkdir()
+        (nested / "inside.txt").write_bytes(b"stay\n")
+
+    def install(patch, armed: dict) -> None:
+        def boom(name, flags, *args, **kwargs):
+            if (
+                armed["on"]
+                and kwargs.get("dir_fd") is not None
+                and name == "nestdir"
+                and flags & os.O_DIRECTORY
+            ):
+                raise OSError(errno.EIO, "open failed")
+            return real(name, flags, *args, **kwargs)
+
+        patch.setattr(os, "open", boom)
+
+    result = _pause_after_failed_cleanup(tmp_path, monkeypatch, prepare, install)
+    assert "nestdir" in result["leftover"]
+    assert (tmp_path / ".azos" / "update" / "generations" / "current" / "nestdir" / "inside.txt").is_file()
+    assert boot_update(tmp_path)["code"] == "UPDATE-PAUSED"
+
+
+def test_listdir_oserror_pauses_instead_of_rolled_back(tmp_path: Path, monkeypatch) -> None:
+    real = os.listdir
+
+    def prepare(gen: Path) -> None:
+        (gen / "current" / "listempty").mkdir()
+
+    def install(patch, armed: dict) -> None:
+        def boom(path):
+            if armed["on"] and isinstance(path, int):
+                link = os.readlink(f"/proc/self/fd/{path}")
+                if link.rstrip("/").endswith(f"{os.sep}listempty"):
+                    raise OSError(errno.EIO, "listdir failed")
+            return real(path)
+
+        patch.setattr(os, "listdir", boom)
+
+    result = _pause_after_failed_cleanup(tmp_path, monkeypatch, prepare, install)
+    assert "listempty" in result["leftover"]
+    assert (tmp_path / ".azos" / "update" / "generations" / "current" / "listempty").is_dir()
+    assert boot_update(tmp_path)["code"] == "UPDATE-PAUSED"
+
+
+def test_rmdir_oserror_pauses_instead_of_rolled_back(tmp_path: Path, monkeypatch) -> None:
+    real = os.rmdir
+
+    def prepare(gen: Path) -> None:
+        (gen / "current" / "emptychild").mkdir()
+
+    def install(patch, armed: dict) -> None:
+        def boom(name, *args, **kwargs):
+            if armed["on"] and kwargs.get("dir_fd") is not None and name == "emptychild":
+                raise OSError(errno.EIO, "rmdir failed")
+            return real(name, *args, **kwargs)
+
+        patch.setattr(os, "rmdir", boom)
+
+    result = _pause_after_failed_cleanup(tmp_path, monkeypatch, prepare, install)
+    assert "emptychild" in result["leftover"]
+    assert (tmp_path / ".azos" / "update" / "generations" / "current" / "emptychild").is_dir()
+    assert boot_update(tmp_path)["code"] == "UPDATE-PAUSED"
+
+
+def test_dotdot_name_is_not_deleted(tmp_path: Path) -> None:
+    """``..`` must not be used as a cleanup name. Removing that guard deletes the parent marker."""
+    box = tmp_path / "box"
+    child = box / "child"
+    child.mkdir(parents=True)
+    (box / "keep.txt").write_bytes(b"keep\n")
+    (child / "inside.txt").write_bytes(b"in\n")
+    _rm(child / "..")
+    assert (box / "keep.txt").read_bytes() == b"keep\n"
+    assert (child / "inside.txt").read_bytes() == b"in\n"
+
+
+def test_relative_cleanup_path_is_not_opened(tmp_path: Path, monkeypatch) -> None:
+    """A relative parent is refused before any directory is opened."""
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep.txt").write_bytes(b"keep\n")
+    calls: list[Path] = []
+    real_open = __import__("azos.update_apply", fromlist=["_open_from_root"])._open_from_root
+
+    def wrapped(directory: Path) -> list[int]:
+        calls.append(Path(directory))
+        return real_open(directory)
+
+    monkeypatch.setattr("azos.update_apply._open_from_root", wrapped)
+    monkeypatch.chdir(tmp_path)
+    _rm(Path("victim"))
+    assert calls == []
+    assert (victim / "keep.txt").read_bytes() == b"keep\n"
 
 
 def test_delete_does_not_cross_a_different_device(tmp_path: Path, monkeypatch) -> None:
