@@ -26,7 +26,7 @@ from azos.cli import main
 from azos.install import adopt_signed, one_click
 from azos.sidenet import OfflineNode
 from azos.measure import PINNED_PUBLIC_KEY
-from azos.update_apply import ACTIVATION_RESIDUAL, _rm, apply_candidate, boot_update
+from azos.update_apply import ACTIVATION_RESIDUAL, _Unsafe, _recheck_held, _rm, apply_candidate, boot_update
 from azos.update_verify import RELEASE_KEY_FINGERPRINT, RELEASE_PUBLIC_KEY
 
 GIT = "0123456789abcdef0123456789abcdef01234567"
@@ -1559,6 +1559,229 @@ def test_nested_stat_does_not_follow_symlinks(tmp_path: Path) -> None:
     assert not (victim / "sub" / "link").is_symlink()
     assert (first / "marker.txt").read_bytes() == b"keep-me\n"
     assert (second / "marker.txt").read_bytes() == b"keep-me\n"
+
+
+def _mounted_tree(tmp_path: Path, name: str) -> tuple[Path, Path]:
+    parent = tmp_path / "generations"
+    mounted = parent / name
+    mounted.mkdir(parents=True)
+    secret = mounted / "secret.txt"
+    secret.write_bytes(b"secret\n")
+    parent.chmod(0o700)
+    return parent, mounted
+
+
+def test_parent_device_mismatch_is_not_entered(tmp_path: Path, monkeypatch) -> None:
+    """A directory whose device differs from its parent is not opened."""
+    parent, mounted = _mounted_tree(tmp_path, "mounted")
+    real_stat = os.stat
+    opens: list[str] = []
+    real_open = os.open
+
+    def fake_stat(path, *args, **kwargs):
+        info = real_stat(path, *args, **kwargs)
+        if kwargs.get("follow_symlinks") is False and path == "mounted":
+            seq = list(info)
+            seq[2] = int(info.st_dev) + 1
+            return os.stat_result(seq)
+        return info
+
+    def fake_open(path, flags, *args, **kwargs):
+        if path == "mounted":
+            opens.append(path)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", fake_stat)
+    monkeypatch.setattr(os, "open", fake_open)
+    leftover = _rm(mounted)
+    assert isinstance(leftover, str) and leftover.endswith(f"{os.sep}mounted")
+    assert opens == []
+    assert (mounted / "secret.txt").read_bytes() == b"secret\n"
+
+
+def test_mountpoint_is_not_entered(tmp_path: Path, monkeypatch) -> None:
+    """``os.path.ismount`` refuses entry even when the device id matches."""
+    _parent, mounted = _mounted_tree(tmp_path, "mounted")
+    real_ismount = os.path.ismount
+
+    def fake_ismount(path: str) -> bool:
+        if str(path).rstrip("/").endswith(f"{os.sep}mounted"):
+            return True
+        return real_ismount(path)
+
+    monkeypatch.setattr(os.path, "ismount", fake_ismount)
+    leftover = _rm(mounted)
+    assert isinstance(leftover, str) and "mounted" in leftover
+    assert (mounted / "secret.txt").read_bytes() == b"secret\n"
+
+
+def test_nested_device_mismatch_stops_the_walk(tmp_path: Path, monkeypatch) -> None:
+    """A mount-like directory below the cleanup root stops that level."""
+    victim = tmp_path / "victim"
+    mounted = victim / "sub" / "mounted"
+    mounted.mkdir(parents=True)
+    (mounted / "secret.txt").write_bytes(b"secret\n")
+    (victim / "sub" / "other.txt").write_bytes(b"other\n")
+    real_stat = os.stat
+
+    def fake_stat(path, *args, **kwargs):
+        info = real_stat(path, *args, **kwargs)
+        if kwargs.get("follow_symlinks") is False and path == "mounted":
+            seq = list(info)
+            seq[2] = int(info.st_dev) + 1
+            return os.stat_result(seq)
+        return info
+
+    monkeypatch.setattr(os, "stat", fake_stat)
+    leftover = _rm(victim)
+    assert isinstance(leftover, str) and "mounted" in leftover
+    assert (mounted / "secret.txt").read_bytes() == b"secret\n"
+
+
+def test_recheck_held_refuses_a_foreign_uid(tmp_path: Path, monkeypatch) -> None:
+    gen = tmp_path / "generations"
+    current = gen / "current"
+    current.mkdir(parents=True)
+    (current / "keep.txt").write_bytes(b"keep\n")
+    gen.chmod(0o700)
+    real = os.fstat
+    armed = {"on": False}
+
+    def fake(fd: int):
+        info = real(fd)
+        if not armed["on"]:
+            return info
+        link = os.readlink(f"/proc/self/fd/{fd}")
+        if not link.rstrip("/").endswith(f"{os.sep}generations"):
+            return info
+        seq = list(info)
+        seq[4] = int(info.st_uid) + 1
+        return os.stat_result(seq)
+
+    monkeypatch.setattr(os, "fstat", fake)
+
+    def arm(parent: Path, name: str) -> None:
+        del parent, name
+        armed["on"] = True
+
+    leftover = _rm(current, before_recheck=arm)
+    assert isinstance(leftover, str)
+    assert (current / "keep.txt").read_bytes() == b"keep\n"
+
+
+def test_recheck_held_refuses_a_nondirectory(tmp_path: Path, monkeypatch) -> None:
+    gen = tmp_path / "generations"
+    current = gen / "current"
+    current.mkdir(parents=True)
+    (current / "keep.txt").write_bytes(b"keep\n")
+    gen.chmod(0o700)
+    real = os.fstat
+    armed = {"on": False}
+
+    def fake(fd: int):
+        info = real(fd)
+        if not armed["on"]:
+            return info
+        link = os.readlink(f"/proc/self/fd/{fd}")
+        if not link.rstrip("/").endswith(f"{os.sep}generations"):
+            return info
+        seq = list(info)
+        seq[0] = stat.S_IFREG | 0o700
+        return os.stat_result(seq)
+
+    monkeypatch.setattr(os, "fstat", fake)
+
+    def arm(parent: Path, name: str) -> None:
+        del parent, name
+        armed["on"] = True
+
+    leftover = _rm(current, before_recheck=arm)
+    assert isinstance(leftover, str)
+    assert (current / "keep.txt").read_bytes() == b"keep\n"
+
+
+def test_recheck_held_refuses_an_lstat_error(tmp_path: Path, monkeypatch) -> None:
+    gen = tmp_path / "generations"
+    current = gen / "current"
+    current.mkdir(parents=True)
+    (current / "keep.txt").write_bytes(b"keep\n")
+    gen.chmod(0o700)
+    real_lstat = Path.lstat
+    armed = {"on": False}
+
+    def boom(self: Path):
+        if armed["on"]:
+            raise OSError(errno.EIO, "lstat failed")
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", boom)
+
+    def arm(parent: Path, name: str) -> None:
+        del parent, name
+        armed["on"] = True
+
+    leftover = _rm(current, before_recheck=arm)
+    assert isinstance(leftover, str)
+    assert (current / "keep.txt").read_bytes() == b"keep\n"
+
+
+def test_recheck_held_refuses_empty_fds(tmp_path: Path) -> None:
+    import pytest
+
+    with pytest.raises(_Unsafe):
+        _recheck_held([], tmp_path)
+
+
+def test_rm_reports_a_target_recreated_after_delete(tmp_path: Path) -> None:
+    """The final remains check must report a target that is present again."""
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "gone.txt").write_bytes(b"x\n")
+
+    def after(parent: Path, name: str) -> None:
+        restored = parent / name
+        restored.mkdir()
+        (restored / "back.txt").write_bytes(b"back\n")
+
+    leftover = _rm(victim, after_delete=after)
+    assert isinstance(leftover, str) and leftover.endswith(f"{os.sep}victim")
+    assert (victim / "back.txt").read_bytes() == b"back\n"
+
+
+def test_unswapped_rollback_reports_staging(tmp_path: Path) -> None:
+    """A failed staging delete before swap is ``rollback_failed`` and pauses."""
+    private, public = _keys()
+    blob = _tar({"hello.txt": b"first\n"})
+    manifest = _manifest(blob, seq=1)
+    _trust(tmp_path, public)
+    _drop(tmp_path, manifest, _sign(private, manifest), blob)
+
+    def stop(staging: Path) -> None:
+        staging.parent.chmod(0o777)
+        raise RuntimeError("stop")
+
+    result = boot_update(tmp_path, hooks={"before_ready": stop})
+    staging = tmp_path / ".azos" / "update" / "generations" / "staging"
+    assert result["outcome"] == "rollback_failed"
+    assert result["outcome"] != "rolled_back"
+    assert isinstance(result["leftover"], str) and result["leftover"].endswith(f"{os.sep}staging")
+    assert staging.is_dir()
+    saved = json.loads((tmp_path / ".azos" / "update" / "state.json").read_text(encoding="utf-8"))
+    assert saved["paused"] is True
+    assert boot_update(tmp_path)["code"] == "UPDATE-PAUSED"
+
+
+def test_failed_staging_discard_names_the_leftover(tmp_path: Path) -> None:
+    """An unready staging directory that cannot be removed is not called discarded."""
+    staging = tmp_path / ".azos" / "update" / "generations" / "staging"
+    staging.mkdir(parents=True)
+    (staging / "partial.txt").write_bytes(b"torn\n")
+    staging.parent.chmod(0o777)
+    result = boot_update(tmp_path)
+    assert (staging / "partial.txt").is_file()
+    assert result["recovered"] == "staging-kept"
+    assert isinstance(result["leftover"], str) and result["leftover"].endswith(f"{os.sep}staging")
+    assert result["recovered"] != "staging-discarded"
 
 
 def test_init_does_not_call_the_userspace_updater() -> None:

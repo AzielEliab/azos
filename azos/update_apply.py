@@ -32,10 +32,11 @@ Boundary (this slice does not pretend these are done):
   generation directory with ``O_DIRECTORY|O_NOFOLLOW`` and holds those fds.
   Modes and the staged bytes are read from the held fds immediately before
   ``renameat``. A symlink planted at an ancestor is not followed. Rollback
-  cleanup deletes a child through those same fds. A symlink planted after the
-  recheck cannot retarget the delete. A delete that stops while the target
-  remains is reported. A child on another device is not entered. What remains
-  is ``ACTIVATION_RESIDUAL``.
+  cleanup deletes a child through the held parent directory fd. It does not
+  follow a symlink. At every directory in the walk it refuses to enter a
+  path when ``os.path.ismount`` is true or when that path's device id differs
+  from its parent, and it stops the walk there. A delete that stops while
+  the target remains is reported. What remains is ``ACTIVATION_RESIDUAL``.
 
 Author: Aziel Eliab.
 """
@@ -123,10 +124,11 @@ ACTIVATION_RESIDUAL = (
     "and before renameat cannot retarget the held directory. It can widen write "
     "access only for a process that acts in that gap. Another user cannot change "
     "the mode of these directories. Root, or this user, can. "
-    "Rollback cleanup deletes a child through those held directory fds. "
-    "A symlink planted after that recheck cannot retarget the delete. "
-    "If the delete stops and the target remains, that failure is reported. "
-    "A child on another device is not entered."
+    "Rollback cleanup deletes a child through the held parent directory fd. "
+    "A symlink is not followed. At every directory in the walk, a path is not "
+    "entered when os.path.ismount is true or when its device id differs from "
+    "its parent, and the walk stops there. A delete that stops while the "
+    "target remains is reported."
 )
 
 BOUNDARY: tuple[str, ...] = (
@@ -1114,10 +1116,28 @@ def _still_present(path: Path) -> bool:
     return path.is_symlink() or path.exists()
 
 
+def _parent_device(dir_fd: int) -> int | None:
+    try:
+        return os.fstat(dir_fd).st_dev
+    except OSError:
+        return None
+
+
+def _mounted_name(dir_fd: int, name: str) -> bool:
+    """True when ``name`` is a mount point, or when that cannot be known."""
+    try:
+        parent = os.readlink(f"/proc/self/fd/{dir_fd}")
+    except OSError:
+        return True
+    try:
+        return os.path.ismount(os.path.join(parent, name))
+    except OSError:
+        return True
+
+
 def _rm_name(
     dir_fd: int,
     name: str,
-    root_dev: int | None,
     *,
     depth: int,
     before_open: Callable[[int, str, int], None] | None,
@@ -1125,8 +1145,8 @@ def _rm_name(
     """Delete ``name`` inside an already-open directory.
 
     Return the leftover relative path when the entry remains. Do not follow
-    a symlink. Do not descend into a directory whose device differs from the
-    root target.
+    a symlink. Do not enter a mount point or a directory whose device id
+    differs from this parent. Stop the walk when that happens.
     """
     try:
         info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
@@ -1142,7 +1162,8 @@ def _rm_name(
         except OSError:
             return name if _entry_remains(dir_fd, name) else None
         return name if _entry_remains(dir_fd, name) else None
-    if root_dev is not None and info.st_dev != root_dev:
+    parent_dev = _parent_device(dir_fd)
+    if parent_dev is None or info.st_dev != parent_dev or _mounted_name(dir_fd, name):
         return name
     if before_open is not None:
         before_open(dir_fd, name, depth)
@@ -1155,16 +1176,14 @@ def _rm_name(
         return name if _entry_remains(dir_fd, name) else None
     try:
         opened = os.fstat(child)
-        if root_dev is None:
-            root_dev = opened.st_dev
-        elif opened.st_dev != root_dev:
+        if opened.st_dev != parent_dev:
             return name
         try:
             entries = list(os.listdir(child))
         except OSError:
             return name if _entry_remains(dir_fd, name) else None
         for entry in entries:
-            leftover = _rm_name(child, entry, root_dev, depth=depth + 1, before_open=before_open)
+            leftover = _rm_name(child, entry, depth=depth + 1, before_open=before_open)
             if leftover:
                 return f"{name}/{leftover}"
     finally:
@@ -1182,6 +1201,7 @@ def _rm(
     hook: Callable[[Path, str], None] | None = None,
     before_recheck: Callable[[Path, str], None] | None = None,
     before_open: Callable[[int, str, int], None] | None = None,
+    after_delete: Callable[[Path, str], None] | None = None,
 ) -> str | None:
     """Delete ``path`` through the held fd of its parent.
 
@@ -1205,7 +1225,9 @@ def _rm(
         _recheck_held(fds, parent)
         if hook is not None:
             hook(parent, name)
-        leftover = _rm_name(fds[-1], name, None, depth=0, before_open=before_open)
+        leftover = _rm_name(fds[-1], name, depth=0, before_open=before_open)
+        if after_delete is not None:
+            after_delete(parent, name)
         if leftover:
             return str(parent / leftover)
         if _entry_remains(fds[-1], name):
@@ -1613,8 +1635,7 @@ class AzosUpdateHost:
             return
         ready = staging / "READY"
         if staging.is_symlink() or not ready.is_file() or ready.is_symlink() or current.exists() or current.is_symlink():
-            self._discard(staging)
-            self.recovered = "staging-discarded"
+            self._note_staging_discard()
             return
         verdict = self._generation_verdict(staging)
         high = self._recorded_high()
@@ -1631,12 +1652,19 @@ class AzosUpdateHost:
                 _rename_children(self.gen, [("staging", "current")])
             except _Unsafe:
                 if _stable_dir(staging):
-                    self._discard(staging)
-                self.recovered = "staging-discarded"
+                    self._note_staging_discard()
+                else:
+                    self.recovered = "staging-kept"
                 return
             self.recovered = "staging-promoted"
             return
-        self._discard(staging)
+        self._note_staging_discard()
+
+    def _note_staging_discard(self) -> None:
+        leftover = self._discard(self.gen / "staging")
+        if leftover:
+            self.recovered = "staging-kept"
+            return
         self.recovered = "staging-discarded"
 
     def _generation_verdict(self, directory: Path) -> dict[str, Any] | None:
@@ -1914,7 +1942,13 @@ def _public(
         "recovered": host.recovered,
         "source": row.get("source") if isinstance(row.get("source"), str) else None,
         "outcome": row.get("outcome") if isinstance(row.get("outcome"), str) else None,
-        "leftover": row.get("leftover") if isinstance(row.get("leftover"), str) else None,
+        "leftover": (
+            row.get("leftover")
+            if isinstance(row.get("leftover"), str)
+            else host.cleanup_leftover
+            if isinstance(host.cleanup_leftover, str)
+            else None
+        ),
         "floor_seq": state.get("floor_seq") if V.sint(state.get("floor_seq")) else None,
         "installed_seq": state.get("installed_seq") if V.sint(state.get("installed_seq")) else None,
         "manifest_hash": state.get("manifest_hash") if isinstance(state.get("manifest_hash"), str) else None,
