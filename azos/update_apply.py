@@ -31,8 +31,9 @@ Boundary (this slice does not pretend these are done):
 - Activation opens every directory from the filesystem root through the
   generation directory with ``O_DIRECTORY|O_NOFOLLOW`` and holds those fds.
   Modes and the staged bytes are read from the held fds immediately before
-  ``renameat``. A symlink planted at an ancestor is not followed. What remains
-  is ``ACTIVATION_RESIDUAL``.
+  ``renameat``. A symlink planted at an ancestor is not followed. Rollback
+  cleanup deletes a child through those same fds, so a symlink planted after
+  the recheck cannot retarget the delete. What remains is ``ACTIVATION_RESIDUAL``.
 
 Author: Aziel Eliab.
 """
@@ -43,7 +44,6 @@ import hashlib
 import io
 import json
 import os
-import shutil
 import stat
 import tarfile
 import time
@@ -120,7 +120,9 @@ ACTIVATION_RESIDUAL = (
     "an ancestor does not become the active tree. A mode change after that read "
     "and before renameat cannot retarget the held directory. It can widen write "
     "access only for a process that acts in that gap. Another user cannot change "
-    "the mode of these directories. Root, or this user, can."
+    "the mode of these directories. Root, or this user, can. "
+    "Rollback cleanup deletes a child through those held directory fds. "
+    "A symlink planted after that recheck cannot retarget the delete."
 )
 
 BOUNDARY: tuple[str, ...] = (
@@ -1085,16 +1087,60 @@ def _write_file(path: Path, data: bytes) -> None:
         os.close(fd)
 
 
-def _rm(path: Path) -> None:
-    if _ancestors_include_symlink(path):
+def _rm_name(dir_fd: int, name: str) -> None:
+    """Delete ``name`` inside an already-open directory. Do not follow a symlink."""
+    try:
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
         return
-    if path.is_symlink():
-        path.unlink()
+    except OSError:
         return
-    if path.is_dir():
-        shutil.rmtree(path)
-    elif path.exists():
-        path.unlink()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        try:
+            os.unlink(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return
+        return
+    try:
+        child = os.open(name, _dir_flags(), dir_fd=dir_fd)
+    except OSError:
+        return
+    try:
+        entries = list(os.listdir(child))
+        for entry in entries:
+            _rm_name(child, entry)
+    finally:
+        os.close(child)
+    try:
+        os.rmdir(name, dir_fd=dir_fd)
+    except OSError:
+        return
+
+
+def _rm(path: Path, *, hook: Callable[[Path, str], None] | None = None) -> None:
+    """Delete ``path`` through the held fd of its parent.
+
+    The parent is opened no-follow and rechecked first. ``hook`` runs after
+    that recheck and before the delete. The delete uses ``unlinkat`` relative
+    to the fd already held, so a symlink planted in the path cannot retarget it.
+    """
+    parent = Path(path).parent
+    name = Path(path).name
+    if not parent.is_absolute() or not name or name in {".", ".."}:
+        return
+    try:
+        fds = _open_from_root(parent)
+    except _Unsafe:
+        return
+    try:
+        _recheck_held(fds, parent)
+        if hook is not None:
+            hook(parent, name)
+        _rm_name(fds[-1], name)
+    except _Unsafe:
+        return
+    finally:
+        _close_fds(fds)
 
 
 class AzosUpdateHost:
@@ -1123,6 +1169,10 @@ class AzosUpdateHost:
         self._transport_failed = False
         self.recovered: str | None = None
         self._expected_artifact: bytes | None = None
+
+    def _discard(self, path: Path) -> None:
+        hook = self.hooks.get("before_rm")
+        _rm(path, hook=hook if callable(hook) else None)
 
     def now(self) -> str:
         return _now()
@@ -1289,7 +1339,7 @@ class AzosUpdateHost:
     def stage(self, data: bytes, manifest: dict[str, Any]) -> None:
         staging = self.gen / "staging"
         self._expected_artifact = None
-        _rm(staging)
+        self._discard(staging)
         self.gen.mkdir(parents=True, exist_ok=True, mode=0o700)
         staging.mkdir(mode=0o700)
         try:
@@ -1312,7 +1362,7 @@ class AzosUpdateHost:
             (staging / "READY").write_text("ready\n", encoding="utf-8")
         except Exception:
             self._expected_artifact = None
-            _rm(staging)
+            self._discard(staging)
             raise
 
     def swap(self) -> None:
@@ -1326,7 +1376,7 @@ class AzosUpdateHost:
         if self._expected_artifact is None:
             raise _Unsafe("staging is not ready")
         if previous.exists() or previous.is_symlink():
-            _rm(previous)
+            self._discard(previous)
         pairs: list[tuple[str, str]] = []
         if current.exists() or current.is_symlink():
             pairs.append(("current", "previous"))
@@ -1388,9 +1438,9 @@ class AzosUpdateHost:
             self._swapped = False
             return
         if not self._swapped:
-            _rm(staging)
+            self._discard(staging)
             return
-        _rm(current)
+        self._discard(current)
         if previous.exists() and not previous.is_symlink():
             try:
                 _rename_children(self.gen, [("previous", "current")])
@@ -1463,7 +1513,7 @@ class AzosUpdateHost:
             return
         ready = staging / "READY"
         if staging.is_symlink() or not ready.is_file() or ready.is_symlink() or current.exists() or current.is_symlink():
-            _rm(staging)
+            self._discard(staging)
             self.recovered = "staging-discarded"
             return
         verdict = self._generation_verdict(staging)
@@ -1481,12 +1531,12 @@ class AzosUpdateHost:
                 _rename_children(self.gen, [("staging", "current")])
             except _Unsafe:
                 if _stable_dir(staging):
-                    _rm(staging)
+                    self._discard(staging)
                 self.recovered = "staging-discarded"
                 return
             self.recovered = "staging-promoted"
             return
-        _rm(staging)
+        self._discard(staging)
         self.recovered = "staging-discarded"
 
     def _generation_verdict(self, directory: Path) -> dict[str, Any] | None:
@@ -1601,7 +1651,7 @@ class AzosUpdateHost:
         )
         if not _stable_dir(self.gen):
             return
-        _rm(rejected)
+        self._discard(rejected)
         try:
             if current.exists() or current.is_symlink():
                 _rename_children(self.gen, [("current", "rejected")])

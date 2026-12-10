@@ -1173,6 +1173,100 @@ def test_recheck_held_does_not_rename_when_the_path_is_replaced(tmp_path: Path) 
     assert not (evil / "generations" / "current").exists()
 
 
+def _clear_incoming(root: Path) -> None:
+    incoming = root / ".azos" / "update" / "incoming"
+    if incoming.is_dir():
+        for child in incoming.iterdir():
+            if child.is_file() and not child.is_symlink():
+                child.unlink()
+
+
+def test_recheck_held_refuses_a_world_writable_ancestor(tmp_path: Path) -> None:
+    """chmod 0777 on an ancestor must stop the rename.
+
+    The check is the ancestor branch of ``_recheck_held``. Removing that
+    branch lets the tree become ``current``.
+    """
+    private, public = _keys()
+    blob = _tar({"hello.txt": b"ancestor\n"})
+    manifest = _manifest(blob, seq=1)
+    _trust(tmp_path, public)
+    _drop(tmp_path, manifest, _sign(private, manifest), blob)
+
+    def loosen(gen: Path) -> None:
+        gen.parent.chmod(0o777)
+
+    result = boot_update(tmp_path, hooks={"before_rename": loosen})
+    assert result["applied"] is False
+    assert result["code"] != "UPDATE-OK"
+    assert not (tmp_path / ".azos" / "update" / "generations" / "current").exists()
+
+
+def test_recheck_held_refuses_a_world_writable_leaf(tmp_path: Path) -> None:
+    """chmod 0777 on the generation directory must stop the rename.
+
+    That directory is the leaf fd in ``_recheck_held``. Removing the leaf
+    mode check lets the tree become ``current``.
+    """
+    private, public = _keys()
+    blob = _tar({"hello.txt": b"leaf\n"})
+    manifest = _manifest(blob, seq=1)
+    _trust(tmp_path, public)
+    _drop(tmp_path, manifest, _sign(private, manifest), blob)
+
+    def loosen(gen: Path) -> None:
+        gen.chmod(0o777)
+
+    result = boot_update(tmp_path, hooks={"before_rename": loosen})
+    assert result["applied"] is False
+    assert result["code"] != "UPDATE-OK"
+    assert not (tmp_path / ".azos" / "update" / "generations" / "current").exists()
+
+
+def test_rm_does_not_delete_a_path_swapped_after_recheck(tmp_path: Path) -> None:
+    """A symlink planted after the recheck must not retarget cleanup.
+
+    ``_rm`` deletes through the directory fd it already holds. The marker
+    reached by the swapped path stays. The original ``previous`` directory
+    is the one removed.
+    """
+    private, public = _keys()
+    _trust(tmp_path, public)
+    first = _tar({"hello.txt": b"first\n"})
+    second = _tar({"hello.txt": b"second\n"})
+    third = _tar({"hello.txt": b"third\n"})
+    one = _manifest(first, seq=1)
+    two = _manifest(second, seq=2)
+    three = _manifest(third, seq=3)
+    _drop(tmp_path, one, _sign(private, one), first)
+    assert boot_update(tmp_path)["code"] == "UPDATE-OK"
+    _clear_incoming(tmp_path)
+    _drop(tmp_path, two, _sign(private, two), second)
+    assert boot_update(tmp_path)["code"] == "UPDATE-OK"
+    _clear_incoming(tmp_path)
+    _drop(tmp_path, three, _sign(private, three), third)
+
+    def plant(parent: Path, name: str) -> None:
+        if name != "previous":
+            return
+        update = parent.parent
+        if update.is_symlink():
+            return
+        marker = tmp_path / "evil-update" / "generations" / "previous"
+        marker.mkdir(parents=True)
+        (marker / "marker.txt").write_bytes(b"keep-me\n")
+        moved = update.parent / "update.real"
+        os.rename(update, moved)
+        update.symlink_to(tmp_path / "evil-update")
+
+    result = boot_update(tmp_path, hooks={"before_rm": plant})
+    assert result["applied"] is False
+    marker = tmp_path / "evil-update" / "generations" / "previous" / "marker.txt"
+    assert marker.is_file()
+    assert marker.read_bytes() == b"keep-me\n"
+    assert not (tmp_path / ".azos" / "update.real" / "generations" / "previous").exists()
+
+
 def test_init_does_not_call_the_userspace_updater() -> None:
     init = (Path(__file__).resolve().parents[1] / "image" / "init").read_text(encoding="utf-8")
     assert "update_apply" not in init
