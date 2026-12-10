@@ -4,9 +4,10 @@ This is the AZ-OS adoption of aziel-runtime ``tools/auto_update_verify.py``
 (the Python twin of ``src/auto-update/manifest.js``). Same canonical bytes,
 same manifest hash, same refusal codes. Fail closed.
 
-The published pin vouches for product ``aziel-runtime`` only. AZ-OS does not
-generate a release key and does not print the private half (that half is not
-in this repository).
+The published pin vouches for product ``aziel-runtime`` only. Another base64
+encoding of those same 32 bytes is still that pin. AZ-OS does not generate a
+release key and does not print the private half (that half is not in this
+repository).
 
 Author: Aziel Eliab. SPDX-License-Identifier: Apache-2.0
 """
@@ -182,7 +183,7 @@ def verify_manifest(
         return {"ok": False, "code": "UPDATE-MANIFEST-SHAPE"}
     if not isinstance(state, dict) or manifest["product"] != state.get("product"):
         return {"ok": False, "code": "UPDATE-PRODUCT"}
-    if public_key == RELEASE_PUBLIC_KEY and manifest["product"] not in RELEASE_KEY_PRODUCTS:
+    if same_release_key(public_key) and manifest["product"] not in RELEASE_KEY_PRODUCTS:
         return {"ok": False, "code": "UPDATE-NO-KEY"}
     if manifest["channel"] not in ACCEPTED_CHANNELS:
         return {"ok": False, "code": "UPDATE-CHANNEL-REFUSED"}
@@ -212,3 +213,17 @@ def fingerprint(public_key: str) -> str | None:
     if len(raw) != 32:
         return None
     return hashlib.sha256(raw).hexdigest()
+
+
+def same_public_key(left: object, right: object) -> bool:
+    """True when both values are the same 32-byte key, in any base64 encoding."""
+    if not isinstance(left, str) or not isinstance(right, str):
+        return False
+    first = fingerprint(left.strip())
+    second = fingerprint(right.strip())
+    return first is not None and first == second
+
+
+def same_release_key(public_key: object) -> bool:
+    """True when ``public_key`` is the published runtime pin, any encoding."""
+    return same_public_key(public_key, RELEASE_PUBLIC_KEY)

@@ -8,6 +8,9 @@ a kernel boot and not an operating-system install.
 Operator trust is the only key source. This module does not generate a
 release key, does not invent a release URL, and does not print key material.
 The published runtime pin is accepted only for product ``aziel-runtime``.
+Another encoding of that pin is the same key and does not authorize ``azos``.
+``PINNED_PUBLIC_KEY`` is empty. Provisioning an azos release key is an owner
+decision. This module does not generate one.
 
 Mesh membership is not delivery. Wi-Fi, Bluetooth, RF, and photon are absent
 on this process. Paid satellite relay stays HELD. A file inbox uses the same
@@ -25,11 +28,11 @@ Boundary (this slice does not pretend these are done):
   share it: ``tools/auto_update_updater.py`` ``apply_offer`` compares length and
   hash, and ``src/auto-update/node-host.js`` has no generation recover
   (``healthCheck`` returns false). Those files stay in aziel-runtime.
-- Ancestor modes are read again immediately before ``renameat``. A chmod of an
-  ancestor after that check and before the rename is the residual window.
-  ``current`` and ``staging`` are swapped with ``renameat`` on a dirfd opened
-  ``O_DIRECTORY|O_NOFOLLOW``, so a symlink planted at those names is not followed.
-  Ancestors above the generation directory are not held open for the whole call.
+- Activation opens every directory from the filesystem root through the
+  generation directory with ``O_DIRECTORY|O_NOFOLLOW`` and holds those fds.
+  Modes and the staged bytes are read from the held fds immediately before
+  ``renameat``. A symlink planted at an ancestor is not followed. What remains
+  is ``ACTIVATION_RESIDUAL``.
 
 Author: Aziel Eliab.
 """
@@ -88,7 +91,8 @@ TRUST_NEED: tuple[str, ...] = (
     "public_key must be the raw 32-byte Ed25519 release public key, base64url. AZ-OS does not generate one and does not ship an azos pin.",
     "The published runtime pin vouches for product aziel-runtime only. Its fingerprint is "
     + V.RELEASE_KEY_FINGERPRINT
-    + ". Using that pin for product azos is UPDATE-NO-KEY. Omit public_key only when product is aziel-runtime and that published pin is the operator's choice.",
+    + ". Using that pin for product azos is UPDATE-NO-KEY, including another encoding of the same 32 bytes. Omit public_key only when product is aziel-runtime and that published pin is the operator's choice.",
+    "PINNED_PUBLIC_KEY is empty. Provisioning an azos release public key is an owner decision. AZ-OS does not generate one. Another encoding of the published runtime pin is still that runtime pin, and it is not an azos key.",
     "auto_update must be true to apply. The default is false (UPDATE-OFF). The environment variable AUTO_UPDATE=on is the same switch.",
     "Offline artifact directory: .azos/update/incoming/ with manifest.json, manifest.sig, and the file named by artifact.name. envelope.json is accepted in place of the two manifest files.",
     "A peer file inbox is .azos/update/peer-inbox/ with the same files. It uses the same signature check. It is not a radio, not LAN hardware, and not a second device.",
@@ -108,6 +112,17 @@ TRUST_NEED: tuple[str, ...] = (
 LOCK_WAIT_SECONDS = 2.0
 LOCK_STALE_SECONDS = 30.0
 
+ACTIVATION_RESIDUAL = (
+    "Activation holds no-follow directory fds from the filesystem root through "
+    "the generation directory. Modes are read from those fds immediately before "
+    "renameat, and the staged bytes are read again from that held directory. "
+    "A path whose inode no longer matches is refused, so a symlink planted at "
+    "an ancestor does not become the active tree. A mode change after that read "
+    "and before renameat cannot retarget the held directory. It can widen write "
+    "access only for a process that acts in that gap. Another user cannot change "
+    "the mode of these directories. Root, or this user, can."
+)
+
 BOUNDARY: tuple[str, ...] = (
     "image/init does not run this module. QEMU PID 1 stays AZOS-BOOT-1 with guardian absent.",
     "Activation is a userspace tree under .azos/update/generations. It does not swap the kernel or the running interpreter.",
@@ -118,6 +133,7 @@ BOUNDARY: tuple[str, ...] = (
     "Worker /v1/version on AZ-OS stays a lockstep gap. This slice does not re-pin lockstep.",
     "No published auto-update-manifest.json is assumed. A missing asset is UPDATE-NO-RELEASE.",
     "Runtime PR 387 (851cc8d90fbdfa578198a112e6482f31bb5de8e0) is not modified.",
+    ACTIVATION_RESIDUAL,
 )
 
 NEXT: tuple[str, ...] = (
@@ -128,6 +144,7 @@ NEXT: tuple[str, ...] = (
     "A Track 2 session with a demonstrated LAN peer before mesh:lan can mean hardware.",
     "A real stable auto-update-manifest.json on AzielEliab/aziel-runtime. Not assumed here.",
     "Upstream node healthCheck still rolls back inside aziel-runtime. This repo does not change that.",
+    "Provisioning the shipped azos release public key is an owner decision. PINNED_PUBLIC_KEY stays empty until then. This module does not generate a key.",
 )
 
 
@@ -280,19 +297,175 @@ def _ancestor_reason(update_home: Path) -> str | None:
     return "ancestor cycle"
 
 
-def _rename_within(parent: Path, source: str, dest: str) -> None:
-    """``renameat`` on a no-follow directory fd. Does not follow a planted symlink."""
-    flags = os.O_RDONLY | os.O_DIRECTORY
+def _dir_flags() -> int:
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+        raise _Unsafe("no-follow open is unavailable")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    return flags
+
+
+def _file_flags() -> int:
+    flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    dirfd = os.open(parent, flags)
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    return flags
+
+
+def _close_fds(fds: list[int]) -> None:
+    for held in reversed(fds):
+        try:
+            os.close(held)
+        except OSError:
+            pass
+
+
+def _ancestors_include_symlink(path: Path) -> bool:
+    """True when an ancestor of ``path`` is a symlink. A missing ancestor is not."""
+    current = Path(path).parent
+    seen: set[Path] = set()
+    while current not in seen:
+        seen.add(current)
+        try:
+            info = current.lstat()
+        except OSError:
+            if current.parent == current:
+                return True
+            current = current.parent
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            return True
+        if current.parent == current:
+            return False
+        current = current.parent
+    return True
+
+
+def _stable_dir(path: Path) -> bool:
+    """False when ``path`` or an ancestor is a symlink."""
+    if Path(path).is_symlink():
+        return False
+    return not _ancestors_include_symlink(path)
+
+
+def _open_from_root(directory: Path) -> list[int]:
+    """Open ``directory`` and every ancestor from ``/`` without following links.
+
+    The returned fds stay open. The caller closes them. A symlink component
+    refuses the open instead of redirecting it.
+    """
+    raw = Path(directory)
+    if not raw.is_absolute():
+        raise _Unsafe("ancestor refused")
+    flags = _dir_flags()
+    fds: list[int] = []
     try:
-        info = os.fstat(dirfd)
-        if not stat.S_ISDIR(info.st_mode):
+        fd = os.open("/", flags)
+        fds.append(fd)
+        try:
+            euid = os.geteuid()
+        except OSError as exc:
+            raise _Unsafe("ancestor refused") from exc
+        for name in raw.parts[1:]:
+            info = os.fstat(fd)
+            if ancestor_verdict(info.st_mode, info.st_uid, euid) == "unsafe":
+                raise _Unsafe("ancestor refused")
+            try:
+                fd = os.open(name, flags, dir_fd=fd)
+            except OSError as exc:
+                raise _Unsafe("ancestor refused") from exc
+            fds.append(fd)
+        leaf = os.fstat(fds[-1])
+        if not stat.S_ISDIR(leaf.st_mode) or leaf.st_uid != euid or leaf.st_mode & 0o022:
             raise _Unsafe("generation directory")
-        os.rename(source, dest, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+        return fds
+    except Exception:
+        _close_fds(fds)
+        raise
+
+
+def _recheck_held(fds: list[int], leaf_path: Path) -> None:
+    """Refuse when a held directory's mode changed or the path names another inode."""
+    if not fds:
+        raise _Unsafe("generation directory")
+    try:
+        euid = os.geteuid()
+    except OSError as exc:
+        raise _Unsafe("ancestor refused") from exc
+    for index, fd in enumerate(fds):
+        info = os.fstat(fd)
+        if index == len(fds) - 1:
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != euid or info.st_mode & 0o022:
+                raise _Unsafe("generation directory")
+            continue
+        if ancestor_verdict(info.st_mode, info.st_uid, euid) == "unsafe":
+            raise _Unsafe("ancestor refused")
+    held = os.fstat(fds[-1])
+    try:
+        found = leaf_path.lstat()
+    except OSError as exc:
+        raise _Unsafe("generation directory was replaced") from exc
+    if stat.S_ISLNK(found.st_mode) or not stat.S_ISDIR(found.st_mode):
+        raise _Unsafe("generation directory was replaced")
+    if found.st_ino != held.st_ino or found.st_dev != held.st_dev:
+        raise _Unsafe("generation directory was replaced")
+
+
+def _read_under(dir_fd: int, directory: str, name: str, cap: int) -> bytes:
+    """Read ``directory/name`` through ``dir_fd``. Do not follow a symlink."""
+    child = os.open(directory, _dir_flags(), dir_fd=dir_fd)
+    try:
+        fd = os.open(name, _file_flags(), dir_fd=child)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > cap:
+                raise _Unsafe("staging is not ready")
+            chunks: list[bytes] = []
+            remaining = cap + 1
+            while remaining > 0:
+                piece = os.read(fd, min(65536, remaining))
+                if not piece:
+                    break
+                chunks.append(piece)
+                remaining -= len(piece)
+            data = b"".join(chunks)
+            if len(data) > cap:
+                raise _Unsafe("staging is not ready")
+            return data
+        finally:
+            os.close(fd)
     finally:
-        os.close(dirfd)
+        os.close(child)
+
+
+def _rename_at(dir_fd: int, source: str, dest: str) -> None:
+    """``renameat`` on a held no-follow directory fd. Does not follow a planted symlink."""
+    os.rename(source, dest, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+
+
+def _rename_children(
+    parent: Path,
+    pairs: list[tuple[str, str]],
+    *,
+    hook: Callable[[Path], None] | None = None,
+    confirm: Callable[[int], None] | None = None,
+) -> None:
+    """Rename children of ``parent`` only while its held fds still match the path."""
+    fds = _open_from_root(parent)
+    try:
+        if hook is not None:
+            hook(parent)
+        if confirm is not None:
+            _recheck_held(fds, parent)
+            confirm(fds[-1])
+        for source, dest in pairs:
+            _recheck_held(fds, parent)
+            _rename_at(fds[-1], source, dest)
+    finally:
+        _close_fds(fds)
 
 
 def _tree_matches(tree: Path, blob: bytes) -> bool:
@@ -561,6 +734,51 @@ def _lock_dir_is_dead(slot: Path) -> bool:
     return False
 
 
+def shipped_azos_pin() -> str:
+    """Shipped azos release pin. Empty until the owner provisions one.
+
+    The value is ``PINNED_PUBLIC_KEY``. This module does not generate a key.
+    """
+    from azos import measure
+
+    pin = measure.PINNED_PUBLIC_KEY
+    if not isinstance(pin, str):
+        return ""
+    return pin.strip()
+
+
+def product_scoped_key(product: str, key_text: object) -> str | None:
+    """Return the public key that may authorize ``product``, or None.
+
+    The published runtime pin authorizes ``aziel-runtime`` only. Matching uses
+    the 32 raw bytes, so another base64 encoding is the same key and does not
+    authorize ``azos``. While ``PINNED_PUBLIC_KEY`` is empty, an operator
+    public key in trust.json is the local azos key only when it is not that
+    runtime pin. Provisioning the shipped pin is an owner decision. Once it
+    is set, only that key authorizes product ``azos``.
+    """
+    if product not in PRODUCTS:
+        return None
+    text = key_text
+    pin = shipped_azos_pin()
+    if text in (None, "") and product == "aziel-runtime":
+        text = V.RELEASE_PUBLIC_KEY
+    if text in (None, "") and product == "azos" and pin:
+        text = pin
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if not stripped or "PRIVATE" in stripped or "BEGIN " in stripped:
+        return None
+    if V.fingerprint(stripped) is None:
+        return None
+    if V.same_release_key(stripped) and product not in V.RELEASE_KEY_PRODUCTS:
+        return None
+    if product == "azos" and pin and not V.same_public_key(stripped, pin):
+        return None
+    return stripped
+
+
 def load_trust(root: Path | str) -> dict[str, Any]:
     """Read operator trust. Missing or refused trust does not invent a key."""
     path = _update_home(Path(root)) / "trust.json"
@@ -628,28 +846,31 @@ def load_trust(root: Path | str) -> dict[str, Any]:
     release = _https_url(loaded.get("release_url")) if isinstance(loaded.get("release_url"), str) else None
     base["release_url"] = release
     key_text = loaded.get("public_key")
-    if key_text in (None, "") and product == "aziel-runtime":
-        key_text = V.RELEASE_PUBLIC_KEY
-    if not isinstance(key_text, str) or "PRIVATE" in key_text or "BEGIN " in key_text:
+    scoped = product_scoped_key(product, key_text)
+    if scoped is None:
         base["public_key"] = None
-        base["code"] = "UPDATE-NO-KEY"
-        return base
-    digest = V.fingerprint(key_text.strip())
-    if digest is None:
-        base["public_key"] = None
-        base["code"] = "UPDATE-NO-KEY"
-        return base
-    if key_text.strip() == V.RELEASE_PUBLIC_KEY and product not in V.RELEASE_KEY_PRODUCTS:
-        base["public_key"] = key_text.strip()
-        base["key_fingerprint"] = digest
         base["configured"] = False
         base["code"] = "UPDATE-NO-KEY"
-        base["need"] = [
-            "The published runtime pin does not vouch for product azos. Put an azos release public key in public_key, or set product to aziel-runtime."
-        ]
+        if isinstance(key_text, str) and V.same_release_key(key_text):
+            base["need"] = [
+                "The published runtime pin does not vouch for product azos. "
+                "Another encoding of that pin is the same key. Put an azos release public key in public_key, "
+                "or set product to aziel-runtime. Provisioning an azos release key is an owner decision. "
+                "AZ-OS does not generate one."
+            ]
+        elif (
+            product == "azos"
+            and shipped_azos_pin()
+            and isinstance(key_text, str)
+            and V.fingerprint(key_text.strip()) is not None
+        ):
+            base["need"] = [
+                "public_key does not match the azos product pin. "
+                "Provisioning that pin is an owner decision. AZ-OS does not generate a release key."
+            ]
         return base
-    base["public_key"] = key_text.strip()
-    base["key_fingerprint"] = digest
+    base["public_key"] = scoped
+    base["key_fingerprint"] = V.fingerprint(scoped)
     base["configured"] = True
     base["code"] = "UPDATE-OK"
     base["need"] = []
@@ -865,6 +1086,8 @@ def _write_file(path: Path, data: bytes) -> None:
 
 
 def _rm(path: Path) -> None:
+    if _ancestors_include_symlink(path):
+        return
     if path.is_symlink():
         path.unlink()
         return
@@ -899,6 +1122,7 @@ class AzosUpdateHost:
         self._bound = False
         self._transport_failed = False
         self.recovered: str | None = None
+        self._expected_artifact: bytes | None = None
 
     def now(self) -> str:
         return _now()
@@ -938,6 +1162,8 @@ class AzosUpdateHost:
     def save(self, state: dict[str, Any]) -> None:
         if self._state_bad:
             return
+        if not _stable_dir(self.home):
+            return
         new_floor = state.get("floor_seq")
         disk_floor = self._disk_floor()
         if isinstance(disk_floor, int) and isinstance(new_floor, int) and new_floor < disk_floor:
@@ -951,6 +1177,8 @@ class AzosUpdateHost:
         os.replace(tmp, self.state_path)
 
     def write_receipt(self, row: dict[str, Any]) -> None:
+        if not _stable_dir(self.home):
+            return
         self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
         with self.receipt_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row, sort_keys=True) + "\n")
@@ -1060,6 +1288,7 @@ class AzosUpdateHost:
 
     def stage(self, data: bytes, manifest: dict[str, Any]) -> None:
         staging = self.gen / "staging"
+        self._expected_artifact = None
         _rm(staging)
         self.gen.mkdir(parents=True, exist_ok=True, mode=0o700)
         staging.mkdir(mode=0o700)
@@ -1075,12 +1304,14 @@ class AzosUpdateHost:
                 raise _Unsafe("tree does not match the signed artifact")
             if _ancestor_reason(self.home):
                 raise _Unsafe("ancestor refused")
+            self._expected_artifact = bytes(data)
             (staging / "manifest.json").write_text(
                 json.dumps(manifest, sort_keys=True) + "\n", encoding="utf-8"
             )
             (staging / "signature.txt").write_text(self._pending_signature + "\n", encoding="utf-8")
             (staging / "READY").write_text("ready\n", encoding="utf-8")
         except Exception:
+            self._expected_artifact = None
             _rm(staging)
             raise
 
@@ -1092,11 +1323,31 @@ class AzosUpdateHost:
             raise _Unsafe("ancestor refused")
         if not (staging / "READY").is_file() or not self._directory_healthy(staging):
             raise _Unsafe("staging is not ready")
+        if self._expected_artifact is None:
+            raise _Unsafe("staging is not ready")
         if previous.exists() or previous.is_symlink():
             _rm(previous)
+        pairs: list[tuple[str, str]] = []
         if current.exists() or current.is_symlink():
-            _rename_within(self.gen, "current", "previous")
-        _rename_within(self.gen, "staging", "current")
+            pairs.append(("current", "previous"))
+        pairs.append(("staging", "current"))
+        expected = self._expected_artifact
+        hook = self.hooks.get("before_rename")
+
+        def confirm(leaf: int) -> None:
+            try:
+                staged = _read_under(leaf, "staging", "artifact.bin", self.cap)
+            except OSError as exc:
+                raise _Unsafe("staging is not ready") from exc
+            if staged != expected:
+                raise _Unsafe("staging is not ready")
+
+        _rename_children(
+            self.gen,
+            pairs,
+            hook=hook if callable(hook) else None,
+            confirm=confirm,
+        )
         self._swapped = True
 
     def health_check(self) -> bool:
@@ -1133,12 +1384,19 @@ class AzosUpdateHost:
         current = self.gen / "current"
         previous = self.gen / "previous"
         staging = self.gen / "staging"
+        if not _stable_dir(self.gen):
+            self._swapped = False
+            return
         if not self._swapped:
             _rm(staging)
             return
         _rm(current)
         if previous.exists() and not previous.is_symlink():
-            os.replace(previous, current)
+            try:
+                _rename_children(self.gen, [("previous", "current")])
+            except _Unsafe:
+                self._swapped = False
+                return
         self._swapped = False
 
     def recover(self) -> None:
@@ -1219,7 +1477,13 @@ class AzosUpdateHost:
             and verdict["seq"] > high
             and self._directory_healthy(staging)
         ):
-            os.replace(staging, current)
+            try:
+                _rename_children(self.gen, [("staging", "current")])
+            except _Unsafe:
+                if _stable_dir(staging):
+                    _rm(staging)
+                self.recovered = "staging-discarded"
+                return
             self.recovered = "staging-promoted"
             return
         _rm(staging)
@@ -1268,7 +1532,9 @@ class AzosUpdateHost:
             return False
         if manifest.get("channel") not in V.ACCEPTED_CHANNELS:
             return False
-        if self.public_key == V.RELEASE_PUBLIC_KEY and manifest["product"] not in V.RELEASE_KEY_PRODUCTS:
+        if product_scoped_key(self.product, self.public_key) != self.public_key:
+            return False
+        if V.same_release_key(self.public_key) and manifest["product"] not in V.RELEASE_KEY_PRODUCTS:
             return False
         return V.sig_ok(self.public_key, manifest, signature)
 
@@ -1310,7 +1576,10 @@ class AzosUpdateHost:
             or not self._directory_healthy(previous)
         ):
             return False
-        os.replace(previous, current)
+        try:
+            _rename_children(self.gen, [("previous", "current")])
+        except _Unsafe:
+            return False
         self.recovered = "previous-restored"
         return True
 
@@ -1330,11 +1599,16 @@ class AzosUpdateHost:
             and high > 0
             and self._directory_healthy(previous)
         )
+        if not _stable_dir(self.gen):
+            return
         _rm(rejected)
-        if current.exists() or current.is_symlink():
-            os.replace(current, rejected)
-        if restore:
-            os.replace(previous, current)
+        try:
+            if current.exists() or current.is_symlink():
+                _rename_children(self.gen, [("current", "rejected")])
+            if restore:
+                _rename_children(self.gen, [("previous", "current")])
+        except _Unsafe:
+            return
 
 
 def _refuse(host: AzosUpdateHost, code: str, source: str) -> dict[str, Any]:
