@@ -135,8 +135,15 @@ class Runtime:
         name: str,
         token: str | None = None,
         args: dict[str, Any] | None = None,
+        *,
+        require_explicit_token: bool = False,
     ) -> dict[str, Any]:
-        return self.executor.run(name, token=token, args=args)
+        return self.executor.run(
+            name,
+            token=token,
+            args=args,
+            require_explicit_token=require_explicit_token,
+        )
 
     def open_session(self, *, token: str | None = None, actor: str = "") -> dict[str, Any]:
         opened = self.shell.open(token=token, actor=actor)

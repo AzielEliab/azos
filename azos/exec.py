@@ -83,6 +83,8 @@ class Executor:
         name: str,
         token: str | None = None,
         args: dict[str, Any] | None = None,
+        *,
+        require_explicit_token: bool = False,
     ) -> dict[str, Any]:
         """Run a registered builtin. Default deny.
 
@@ -96,7 +98,7 @@ class Executor:
             raise AuthorizationError(
                 f"unauthorized: {action!r} is not a registered safe builtin"
             )
-        token_hash = self._require_token(token)
+        token_hash = self._require_token(token, require_explicit_token=require_explicit_token)
         handler = _HANDLERS[action]
         payload = dict(args or {})
         if token and "token" not in payload:
@@ -112,12 +114,17 @@ class Executor:
             )
         return result
 
-    def _require_token(self, token: str | None) -> str:
+    def _require_token(
+        self, token: str | None, *, require_explicit_token: bool = False
+    ) -> str:
         arc = self.runtime.arc
-        if token:
-            if not arc.verify(token):
+        tok = token.strip() if isinstance(token, str) else ""
+        if tok:
+            if not arc.verify(tok):
                 raise AuthorizationError("unauthorized: token missing or revoked")
-            return arc.token_hash(token)
+            return arc.token_hash(tok)
+        if require_explicit_token:
+            raise AuthorizationError("unauthorized: explicit ARC token required")
         if arc.has_active():
             hashes = arc.active_hashes()
             return hashes[0] if hashes else "active-session"
