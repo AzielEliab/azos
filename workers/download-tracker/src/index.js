@@ -366,10 +366,50 @@ set -euo pipefail
 HOST="${HOST}"
 ASSET="${DEFAULT_ASSET}"
 WORKDIR="\${AZOS_HOME:-\$HOME/azos}"
-mkdir -p "\$WORKDIR"
-cd "\$WORKDIR"
+PINNED_ASSET="azos-0.3.0.tar.gz"
+PINNED_SHA256="399dc17c5b8677669163edde8234241fcc14ecbb4e990e20745ee4cca822c653"
+# AUD-070: verify the downloaded archive SHA-256 before extracting or installing.
+fail() {
+  echo "azos install: $*" >&2
+  exit 1
+}
+EXPECTED_SHA256=""
+if [ -n "\${AZOS_TARBALL_SHA256:-}" ]; then
+  EXPECTED_SHA256="$(printf '%s' "\${AZOS_TARBALL_SHA256}" | tr 'A-F' 'a-f')"
+elif [ "\${ASSET}" = "\${PINNED_ASSET}" ]; then
+  EXPECTED_SHA256="\${PINNED_SHA256}"
+else
+  fail "custom asset '\${ASSET}' has no pinned digest; set AZOS_TARBALL_SHA256=<sha256> (refusing unverified download)"
+fi
+if ! printf '%s' "\${EXPECTED_SHA256}" | grep -Eq '^[0-9a-f]{64}$'; then
+  fail "expected SHA-256 is not a 64-character hex digest; refusing to install"
+fi
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -- "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 -- "$1" | awk '{print $1}'
+  else
+    return 127
+  fi
+}
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+  fail "no SHA-256 tool found (need sha256sum or shasum); refusing to install unverified archive"
+fi
+cleanup() { if [ -n "\${TMP_ARCHIVE:-}" ]; then rm -f -- "\${TMP_ARCHIVE}"; fi; return 0; }
+trap cleanup EXIT
+mkdir -p "$WORKDIR"
+cd "$WORKDIR"
+TMP_ARCHIVE="$(mktemp "./.\${ASSET##*/}.XXXXXX")"
 echo "Downloading counted tarball from \${HOST}/download (User-Agent Mozilla/5.0)…"
-curl -fsSL -A 'Mozilla/5.0' "\${HOST}/download?asset=\${ASSET}" -o "\${ASSET}"
+curl -fsSL -A 'Mozilla/5.0' "\${HOST}/download?asset=\${ASSET}" -o "\${TMP_ARCHIVE}"
+ACTUAL_SHA256="$(sha256_of "\${TMP_ARCHIVE}" | tr 'A-F' 'a-f')" || fail "SHA-256 computation failed; refusing to install"
+if [ "\${ACTUAL_SHA256}" != "\${EXPECTED_SHA256}" ]; then
+  fail "SHA-256 mismatch for \${ASSET}: expected \${EXPECTED_SHA256}, got \${ACTUAL_SHA256:-<none>}; refusing to extract"
+fi
+echo "SHA-256 verified: \${ACTUAL_SHA256}"
+mv -f -- "\${TMP_ARCHIVE}" "\${ASSET}"
+TMP_ARCHIVE=""
 tar -xzf "\${ASSET}"
 DIR="\$(find . -maxdepth 1 -type d -name 'azos-*' | head -n 1)"
 if [ -n "\${DIR}" ]; then
