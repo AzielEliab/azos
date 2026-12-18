@@ -138,14 +138,29 @@ def make_handler(runtime: Runtime):
 
             if path == "/api/exec":
                 name = str(payload.get("name") or payload.get("action") or "")
-                token = payload.get("token")
-                token_s = str(token) if token else None
+                raw_token = payload.get("token")
+                token_s = raw_token.strip() if isinstance(raw_token, str) else ""
+                if not token_s:
+                    self._json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "unauthorized: explicit ARC token required",
+                            "invite": invite_text(),
+                        },
+                    )
+                    return
                 args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
                 if "message" in payload and "message" not in args:
                     args = dict(args)
                     args["message"] = payload.get("message")
                 try:
-                    out = runtime.run(name, token=token_s, args=args)
+                    out = runtime.run(
+                        name,
+                        token=token_s,
+                        args=args,
+                        require_explicit_token=True,
+                    )
                 except Exception as exc:
                     self._json(
                         403,
@@ -160,8 +175,18 @@ def make_handler(runtime: Runtime):
                 return
 
             if path == "/api/session":
-                token = payload.get("token")
-                token_s = str(token) if token else None
+                raw_token = payload.get("token")
+                token_s = raw_token.strip() if isinstance(raw_token, str) else ""
+                if not token_s:
+                    self._json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "unauthorized: explicit ARC token required",
+                            "invite": invite_text(),
+                        },
+                    )
+                    return
                 actor = str(payload.get("actor") or "operator")
                 try:
                     opened = runtime.open_session(token=token_s, actor=actor)
@@ -175,8 +200,18 @@ def make_handler(runtime: Runtime):
                 return
 
             if path == "/api/shell":
-                token = payload.get("token")
-                token_s = str(token) if token else None
+                raw_token = payload.get("token")
+                token_s = raw_token.strip() if isinstance(raw_token, str) else ""
+                if not token_s:
+                    self._json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "unauthorized: explicit ARC token required",
+                            "invite": invite_text(),
+                        },
+                    )
+                    return
                 session_id = str(payload.get("session") or payload.get("session_id") or "")
                 command = str(payload.get("command") or payload.get("line") or "")
                 if not session_id:
@@ -197,8 +232,18 @@ def make_handler(runtime: Runtime):
                 return
 
             if path == "/api/close":
-                token = payload.get("token")
-                token_s = str(token) if token else None
+                raw_token = payload.get("token")
+                token_s = raw_token.strip() if isinstance(raw_token, str) else ""
+                if not token_s:
+                    self._json(
+                        403,
+                        {
+                            "ok": False,
+                            "error": "unauthorized: explicit ARC token required",
+                            "invite": invite_text(),
+                        },
+                    )
+                    return
                 session_id = str(payload.get("session") or payload.get("session_id") or "")
                 try:
                     out = runtime.shell.close(session_id, token=token_s)
